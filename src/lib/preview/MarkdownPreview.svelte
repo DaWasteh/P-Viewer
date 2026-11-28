@@ -1,10 +1,11 @@
 <script lang="ts">
   import { tick, onMount } from "svelte";
-  import { ChevronDown, ChevronsDownUp, ChevronsUpDown, ListTree } from "@lucide/svelte";
+  import { ChevronDown, ChevronsDownUp, ChevronsUpDown, ListTree, Maximize2 } from "@lucide/svelte";
   import { isRelativeImageSource, readLocalImages } from "$lib/files/localImages";
   import { resolveDocumentReference } from "$lib/files/paths";
   import { rememberScroll } from "./scrollMemory";
   import { collectAnchors, type PreviewSyncController, type SourceAnchor } from "./sync";
+  import { invalidateTableMeasurements, layoutTables } from "./tableLayout";
   import "katex/dist/katex.min.css";
   import "highlight.js/styles/github-dark-dimmed.css";
   import "./markdown-body.css";
@@ -19,10 +20,12 @@
     path?: string;
     fontSize?: number;
     theme?: "dark" | "light";
+    wideMode?: boolean;
     scrollMemory?: { top: number };
     /** Split view synchronisation with the editor (issue #2). */
     sync?: PreviewSyncController;
     onOpenPath?: (path: string) => void;
+    onWideModeChange?: (wide: boolean) => void;
   }
 
   let {
@@ -30,24 +33,97 @@
     path = "",
     fontSize = 16,
     theme = "dark",
+    wideMode = false,
     scrollMemory,
     sync,
     onOpenPath = () => undefined,
+    onWideModeChange = () => undefined,
   }: Props = $props();
 
   let rendered = $state("");
   let headings = $state<MarkdownHeading[]>([]);
+  let activeHeadingId = $state("");
   let renderError = $state("");
   let showOutline = $state(false);
   let previewHost: HTMLDivElement;
   let articleScroll: HTMLDivElement;
+  let outlineHost = $state<HTMLElement | null>(null);
+  let layoutFrame = 0;
+  let outlineFrame = 0;
+
+  function scheduleTableLayout(invalidate = false): void {
+    if (!article) return;
+    if (invalidate) invalidateTableMeasurements(article);
+    cancelAnimationFrame(layoutFrame);
+    layoutFrame = requestAnimationFrame(() => {
+      if (!article) return;
+      layoutTables(article, { scroller: articleScroll, allowBreakout: !wideMode });
+      invalidateAnchors();
+    });
+  }
+
+  function updateActiveHeading(): void {
+    if (!article || !articleScroll || headings.length === 0) {
+      activeHeadingId = "";
+      return;
+    }
+    const threshold = articleScroll.getBoundingClientRect().top + 56;
+    let currentId = headings[0]?.id ?? "";
+    for (const heading of headings) {
+      const element = fragmentTarget(heading.id);
+      if (!element || element.getClientRects().length === 0) continue;
+      if (element.getBoundingClientRect().top <= threshold) currentId = heading.id;
+      else break;
+    }
+    if (currentId !== activeHeadingId) {
+      activeHeadingId = currentId;
+      outlineHost
+        ?.querySelector<HTMLElement>(`button[data-heading-id="${CSS.escape(currentId)}"]`)
+        ?.scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  function scheduleOutlineSync(): void {
+    cancelAnimationFrame(outlineFrame);
+    outlineFrame = requestAnimationFrame(updateActiveHeading);
+  }
+
   onMount(() => {
     const observer = new ResizeObserver(([entry]) => {
       showOutline = entry.contentRect.width >= 720;
+      scheduleTableLayout(false);
       invalidateAnchors();
     });
     observer.observe(previewHost);
-    return () => observer.disconnect();
+    return () => {
+      cancelAnimationFrame(layoutFrame);
+      cancelAnimationFrame(outlineFrame);
+      observer.disconnect();
+    };
+  });
+
+  $effect(() => {
+    const scroller = articleScroll;
+    if (!scroller) return;
+    const observer = new ResizeObserver(() => scheduleTableLayout(false));
+    observer.observe(scroller);
+    scroller.addEventListener("scroll", scheduleOutlineSync, { passive: true });
+    return () => {
+      observer.disconnect();
+      scroller.removeEventListener("scroll", scheduleOutlineSync);
+    };
+  });
+
+  // Re-measure tables when font size changes; re-distribute when wideMode or outline changes.
+  $effect(() => {
+    fontSize;
+    if (article) scheduleTableLayout(true);
+  });
+
+  $effect(() => {
+    wideMode;
+    showOutline;
+    if (article) scheduleTableLayout(false);
   });
 
   // Source anchors are measured once per layout, never on every scroll event.
@@ -73,11 +149,20 @@
     // Images and other late layout changes move everything below them.
     const observer = new ResizeObserver(() => invalidateAnchors());
     observer.observe(current);
-    const loaded = () => invalidateAnchors();
+    const loaded = () => {
+      scheduleTableLayout(true);
+      invalidateAnchors();
+    };
+    const toggled = () => {
+      scheduleTableLayout(false);
+      invalidateAnchors();
+    };
     current.addEventListener("load", loaded, true);
+    current.addEventListener("toggle", toggled, true);
     return () => {
       observer.disconnect();
       current.removeEventListener("load", loaded, true);
+      current.removeEventListener("toggle", toggled, true);
     };
   });
 
@@ -151,6 +236,58 @@
     return Number(heading.tagName.slice(1));
   }
 
+  async function copyCodeText(text: string): Promise<boolean> {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      try {
+        const area = document.createElement("textarea");
+        area.value = text;
+        area.style.position = "fixed";
+        area.style.opacity = "0";
+        document.body.append(area);
+        area.select();
+        const ok = document.execCommand("copy");
+        area.remove();
+        return ok;
+      } catch {
+        return false;
+      }
+    }
+  }
+
+  function decorateCodeBlocks(container: HTMLElement): void {
+    for (const pre of Array.from(container.querySelectorAll<HTMLPreElement>("pre"))) {
+      if (pre.parentElement?.classList.contains("code-block")) continue;
+      const parent = pre.parentElement;
+      if (!parent) continue;
+      const wrapper = document.createElement("div");
+      wrapper.className = "code-block";
+      parent.insertBefore(wrapper, pre);
+      wrapper.append(pre);
+
+      const tools = document.createElement("div");
+      tools.className = "code-block-tools";
+      const code = pre.querySelector("code");
+      const langMatch = code?.className.match(/\blanguage-([\w-]+)\b/);
+      if (langMatch && !/^(?:txt|text|plain|plaintext|nohighlight)$/i.test(langMatch[1])) {
+        const badge = document.createElement("span");
+        badge.className = "code-block-lang";
+        badge.textContent = langMatch[1];
+        tools.append(badge);
+      }
+      const copyButton = document.createElement("button");
+      copyButton.type = "button";
+      copyButton.className = "code-copy-button";
+      copyButton.setAttribute("aria-label", "Codeblock kopieren");
+      copyButton.title = "Code in die Zwischenablage kopieren";
+      copyButton.textContent = "Kopieren";
+      tools.append(copyButton);
+      wrapper.prepend(tools);
+    }
+  }
+
   function decorateDocument(): void {
     if (!article) return;
     article.onclick = handleArticleClick;
@@ -164,7 +301,10 @@
       button.innerHTML = "<span aria-hidden=\"true\">⌄</span>";
       heading.prepend(button);
     }
+    decorateCodeBlocks(article);
     updateFoldVisibility();
+    layoutTables(article, { scroller: articleScroll, allowBreakout: !wideMode });
+    scheduleOutlineSync();
     void resolveLocalImages();
   }
 
@@ -242,7 +382,9 @@
         (element as HTMLElement).hidden = collapsedLevels.length > 0;
       }
     }
+    layoutTables(article, { scroller: articleScroll, allowBreakout: !wideMode });
     invalidateAnchors();
+    scheduleOutlineSync();
   }
 
   function setAllCollapsed(collapsed: boolean): void {
@@ -272,6 +414,26 @@
 
   function handleArticleClick(event: MouseEvent): void {
     const target = event.target as Element;
+    const copyButton = target.closest<HTMLButtonElement>(".code-copy-button");
+    if (copyButton) {
+      const codeBlock = copyButton.closest(".code-block");
+      const text = codeBlock?.querySelector("pre code")?.textContent ?? codeBlock?.querySelector("pre")?.textContent ?? "";
+      const tools = copyButton.closest<HTMLElement>(".code-block-tools");
+      void copyCodeText(text).then((copied) => {
+        if (!copied || !copyButton.isConnected) return;
+        copyButton.textContent = "Kopiert";
+        copyButton.dataset.copied = "true";
+        if (tools) tools.dataset.copied = "true";
+        window.setTimeout(() => {
+          if (!copyButton.isConnected) return;
+          copyButton.textContent = "Kopieren";
+          delete copyButton.dataset.copied;
+          if (tools) delete tools.dataset.copied;
+        }, 1_500);
+      });
+      return;
+    }
+
     const foldButton = target.closest<HTMLButtonElement>(".heading-fold");
     if (foldButton) {
       const heading = foldButton.parentElement;
@@ -314,36 +476,54 @@
 
 <div
   class:light={theme === "light"}
+  class:wide={wideMode}
   class:outline-hidden={!showOutline || headings.length === 0}
   class="markdown-preview"
   bind:this={previewHost}
   style={`--preview-font-size: ${fontSize}px`}
 >
   <div class="preview-toolbar">
-    <button class:active={showOutline} aria-pressed={showOutline} title="Gliederung ein-/ausblenden" onclick={() => (showOutline = !showOutline)}>
+    <button class:active={showOutline} aria-pressed={showOutline} aria-label="Gliederung" title="Gliederung ein-/ausblenden" onclick={() => (showOutline = !showOutline)}>
       <ListTree size={15} aria-hidden="true" />
       <span>Gliederung</span>
     </button>
     <span class="separator"></span>
-    <button title="Alle Abschnitte aufklappen" onclick={() => setAllCollapsed(false)}>
+    <button aria-label="Aufklappen" title="Alle Abschnitte aufklappen" onclick={() => setAllCollapsed(false)}>
       <ChevronsUpDown size={15} aria-hidden="true" />
       <span>Aufklappen</span>
     </button>
-    <button title="Alle Abschnitte einklappen" onclick={() => setAllCollapsed(true)}>
+    <button aria-label="Einklappen" title="Alle Abschnitte einklappen" onclick={() => setAllCollapsed(true)}>
       <ChevronsDownUp size={15} aria-hidden="true" />
       <span>Einklappen</span>
+    </button>
+    <span class="separator"></span>
+    <button
+      class:active={wideMode}
+      aria-pressed={wideMode}
+      aria-label="Volle Breite"
+      title={wideMode ? "Auf angenehme Lesebreite wechseln (breite Tabellen nutzen weiterhin den freien Platz)" : "Volle Fensterbreite für das gesamte Dokument verwenden"}
+      onclick={() => onWideModeChange(!wideMode)}
+    >
+      <Maximize2 size={14} aria-hidden="true" />
+      <span>Volle Breite</span>
     </button>
   </div>
 
   <div class="preview-grid">
     {#if showOutline && headings.length > 0}
-      <aside class="outline" aria-label="Dokumentgliederung">
+      <aside class="outline" aria-label="Dokumentgliederung" bind:this={outlineHost}>
         <div class="outline-title">INHALT</div>
         {#each headings as heading}
           <button
+            class:active={activeHeadingId === heading.id}
+            aria-current={activeHeadingId === heading.id ? "location" : undefined}
+            data-heading-id={heading.id}
             style={`--heading-depth: ${heading.depth}`}
             title={heading.text}
-            onclick={() => void openHeading(heading.id)}
+            onclick={() => {
+              activeHeadingId = heading.id;
+              void openHeading(heading.id);
+            }}
           >
             <ChevronDown size={11} aria-hidden="true" />
             <span>{heading.text}</span>
@@ -468,6 +648,13 @@
     background: #20242c;
   }
 
+  .outline button.active {
+    color: #e8ecff;
+    background: #232a42;
+    box-shadow: inset 2px 0 0 #7183e7;
+    font-weight: 600;
+  }
+
   .outline button span {
     overflow: hidden;
     font-size: 10px;
@@ -498,6 +685,10 @@
     margin: 0 auto;
     padding: 38px 0 110px;
     font-size: var(--preview-font-size);
+  }
+
+  .markdown-preview.wide .markdown-body {
+    width: calc(100% - 48px);
   }
 
   .render-error,
@@ -546,6 +737,12 @@
     background: #e8eaf0;
   }
 
+  .light .outline button.active {
+    color: #253686;
+    background: #e3e8fb;
+    box-shadow: inset 2px 0 0 #5369d8;
+  }
+
   .light .separator {
     background: #d8dbe2;
   }
@@ -557,6 +754,12 @@
 
     .markdown-body {
       width: calc(100% - 38px);
+    }
+  }
+
+  @container (max-width: 440px) {
+    .preview-toolbar button span {
+      display: none;
     }
   }
 </style>

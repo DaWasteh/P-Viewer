@@ -1,9 +1,10 @@
 <script lang="ts">
   import { rememberScroll } from "./scrollMemory";
-  import { Hash, Table2 } from "@lucide/svelte";
+  import { Hash, Search, Table2, WrapText, X } from "@lucide/svelte";
   import {
     delimiterLabel,
     parseCsv,
+    queryCsvRows,
     type CsvDelimiterChoice,
     type CsvTable,
   } from "./csv";
@@ -22,9 +23,21 @@
   let delimiterChoice = $state<CsvDelimiterChoice>("auto");
   let headerRow = $state(true);
   let showRowNumbers = $state(true);
+  let wrapCells = $state(false);
+  let filterText = $state("");
+  let sortColumn = $state<number | null>(null);
+  let sortDirection = $state<"asc" | "desc">("asc");
 
   const headerCells = $derived(table && headerRow ? table.rows[0] ?? [] : []);
   const bodyRows = $derived(table ? (headerRow ? table.rows.slice(1) : table.rows) : []);
+  const visibleRows = $derived(
+    queryCsvRows(bodyRows, {
+      filter: filterText,
+      sortColumn,
+      sortDirection,
+      numeric: sortColumn !== null ? Boolean(table?.numericColumns[sortColumn]) : false,
+    }),
+  );
 
   $effect(() => {
     const source = content;
@@ -32,9 +45,24 @@
     const choice = delimiterChoice;
     const timer = window.setTimeout(() => {
       table = source.trim() ? parseCsv(source, choice, name) : null;
+      if (table && sortColumn !== null && sortColumn >= table.columnCount) {
+        sortColumn = null;
+      }
     }, 100);
     return () => window.clearTimeout(timer);
   });
+
+  function toggleSort(column: number): void {
+    if (sortColumn !== column) {
+      sortColumn = column;
+      sortDirection = "asc";
+    } else if (sortDirection === "asc") {
+      sortDirection = "desc";
+    } else {
+      sortColumn = null;
+      sortDirection = "asc";
+    }
+  }
 
   function columnLabel(index: number): string {
     let label = "";
@@ -47,7 +75,7 @@
   }
 </script>
 
-<div class:light={theme === "light"} class="csv-preview" style={`--csv-font-size: ${fontSize}px`}>
+<div class:light={theme === "light"} class:wrap-cells={wrapCells} class="csv-preview" style={`--csv-font-size: ${fontSize}px`}>
   <div class="csv-toolbar">
     <label>
       <span>Trennzeichen</span>
@@ -59,17 +87,40 @@
         <option value="|">Pipe</option>
       </select>
     </label>
-    <button class:active={headerRow} aria-pressed={headerRow} title="Erste Zeile als Kopfzeile darstellen" onclick={() => (headerRow = !headerRow)}>
+    <button class:active={headerRow} aria-pressed={headerRow} aria-label="Kopfzeile" title="Erste Zeile als Kopfzeile darstellen" onclick={() => (headerRow = !headerRow)}>
       <Table2 size={15} aria-hidden="true" />
       <span>Kopfzeile</span>
     </button>
-    <button class:active={showRowNumbers} aria-pressed={showRowNumbers} title="Zeilennummern ein-/ausblenden" onclick={() => (showRowNumbers = !showRowNumbers)}>
+    <button class:active={showRowNumbers} aria-pressed={showRowNumbers} aria-label="Zeilennummern" title="Zeilennummern ein-/ausblenden" onclick={() => (showRowNumbers = !showRowNumbers)}>
       <Hash size={15} aria-hidden="true" />
       <span>Zeilennummern</span>
     </button>
+    <button class:active={wrapCells} aria-pressed={wrapCells} aria-label="Umbruch" title="Lange Zellinhalte umbrechen" onclick={() => (wrapCells = !wrapCells)}>
+      <WrapText size={15} aria-hidden="true" />
+      <span>Umbruch</span>
+    </button>
+    <div class="csv-filter">
+      <Search size={12} aria-hidden="true" />
+      <input
+        type="text"
+        bind:value={filterText}
+        placeholder="Filtern …"
+        aria-label="Tabelle filtern"
+        spellcheck="false"
+      />
+      {#if filterText}
+        <button class="filter-clear" aria-label="Filter zurücksetzen" title="Filter leeren" onclick={() => (filterText = "")}>
+          <X size={12} aria-hidden="true" />
+        </button>
+      {/if}
+    </div>
     {#if table}
       <span class="table-stats">
-        {table.totalRows.toLocaleString("de-DE")} {table.totalRows === 1 ? "Zeile" : "Zeilen"} ·
+        {#if filterText.trim()}
+          {visibleRows.length.toLocaleString("de-DE")} von {bodyRows.length.toLocaleString("de-DE")} Zeilen ·
+        {:else}
+          {table.totalRows.toLocaleString("de-DE")} {table.totalRows === 1 ? "Zeile" : "Zeilen"} ·
+        {/if}
         {table.columnCount.toLocaleString("de-DE")} {table.columnCount === 1 ? "Spalte" : "Spalten"}
       </span>
     {/if}
@@ -93,24 +144,55 @@
           <tr>
             {#if showRowNumbers}<th class="row-number" scope="col" aria-label="Zeile"></th>{/if}
             {#each { length: table.columnCount } as _, column}
-              <th scope="col" class:numeric={table.numericColumns[column]}>
-                {#if headerRow}
-                  {headerCells[column] ?? ""}
-                  <small>{columnLabel(column)}</small>
-                {:else}
-                  {columnLabel(column)}
-                {/if}
+              {@const headingText = headerRow ? (headerCells[column] ?? "") : columnLabel(column)}
+              {@const activeSort = sortColumn === column}
+              <th
+                scope="col"
+                class:numeric={table.numericColumns[column]}
+                class:sorted={activeSort}
+                aria-sort={activeSort ? (sortDirection === "asc" ? "ascending" : "descending") : "none"}
+                title={headingText ? `${headingText} — Klicken zum Sortieren` : `Spalte ${columnLabel(column)} — Klicken zum Sortieren`}
+              >
+                <button
+                  type="button"
+                  class="sort-header"
+                  class:numeric={table.numericColumns[column]}
+                  onclick={() => toggleSort(column)}
+                >
+                  <span class="header-copy">
+                    {#if headerRow}
+                      <span class="header-text">{headerCells[column] ?? ""}</span>
+                      <small>{columnLabel(column)}</small>
+                    {:else}
+                      <span class="header-text">{columnLabel(column)}</span>
+                    {/if}
+                  </span>
+                  {#if activeSort}
+                    <span class="sort-indicator" aria-hidden="true">{sortDirection === "asc" ? "▲" : "▼"}</span>
+                  {/if}
+                </button>
               </th>
             {/each}
           </tr>
         </thead>
         <tbody>
-          {#each bodyRows as row, rowIndex}
+          {#each visibleRows as entry (entry.index)}
             <tr>
-              {#if showRowNumbers}<td class="row-number">{rowIndex + 1 + (headerRow ? 1 : 0)}</td>{/if}
+              {#if showRowNumbers}<td class="row-number">{entry.index + 1 + (headerRow ? 1 : 0)}</td>{/if}
               {#each { length: table.columnCount } as _, column}
-                <td class:numeric={table.numericColumns[column]} class:empty={!(row[column] ?? "").trim()}>{row[column] ?? ""}</td>
+                {@const cellValue = entry.cells[column] ?? ""}
+                <td
+                  class:numeric={table.numericColumns[column]}
+                  class:empty={!cellValue.trim()}
+                  title={cellValue || undefined}
+                >{cellValue}</td>
               {/each}
+            </tr>
+          {:else}
+            <tr>
+              <td class="no-matches" colspan={table.columnCount + (showRowNumbers ? 1 : 0)}>
+                Keine passenden Zeilen für „{filterText.trim()}“.
+              </td>
             </tr>
           {/each}
         </tbody>
@@ -126,6 +208,7 @@
 
 <style>
   .csv-preview {
+    container-type: inline-size;
     display: grid;
     width: 100%;
     height: 100%;
@@ -186,6 +269,41 @@
     background: #242833;
   }
 
+  .csv-filter {
+    display: flex;
+    height: 26px;
+    width: min(170px, 24vw);
+    min-width: 96px;
+    align-items: center;
+    gap: 5px;
+    padding: 0 5px 0 8px;
+    border: 1px solid #343945;
+    border-radius: 5px;
+    color: #7f8797;
+    background: #111419;
+  }
+
+  .csv-filter:focus-within {
+    border-color: #6679dd;
+  }
+
+  .csv-filter input {
+    min-width: 0;
+    flex: 1;
+    border: 0;
+    outline: none;
+    color: #cbd0da;
+    background: transparent;
+    font-size: 10px;
+  }
+
+  .csv-filter .filter-clear {
+    width: 18px;
+    height: 18px;
+    padding: 0;
+    justify-content: center;
+  }
+
   .table-stats {
     overflow: hidden;
     margin-left: auto;
@@ -230,14 +348,71 @@
     white-space: pre;
   }
 
+  .wrap-cells td:not(.row-number) {
+    max-width: 480px;
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+    text-overflow: clip;
+  }
+
   th {
     position: sticky;
     top: 0;
     z-index: 1;
+    padding: 0;
     color: #eef0f5;
     background: #1d2028;
     font-weight: 650;
     white-space: nowrap;
+  }
+
+  th.sorted {
+    background: #242a3d;
+  }
+
+  .sort-header {
+    display: flex;
+    width: 100%;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 5px 11px;
+    border: 0;
+    color: inherit;
+    background: transparent;
+    cursor: pointer;
+    font: inherit;
+    text-align: left;
+  }
+
+  .sort-header.numeric {
+    text-align: right;
+  }
+
+  .sort-header:hover {
+    background: rgb(113 131 231 / 12%);
+  }
+
+  .header-copy {
+    min-width: 0;
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .sort-indicator {
+    flex: 0 0 auto;
+    color: #8796ed;
+    font-size: 0.72em;
+  }
+
+  td.no-matches {
+    padding: 20px 14px;
+    color: #7f8797;
+    font-family: var(--font-ui);
+    font-size: 12px;
+    text-align: center;
+    white-space: normal;
   }
 
   th small {
@@ -320,10 +495,15 @@
     background: #f6f7f9;
   }
 
-  .light select {
+  .light select,
+  .light .csv-filter {
     border-color: #d3d6de;
     color: #2e3440;
     background: #fff;
+  }
+
+  .light .csv-filter input {
+    color: #2e3440;
   }
 
   .light .csv-toolbar button:hover,
@@ -340,6 +520,14 @@
   .light th {
     color: #202530;
     background: #eef0f4;
+  }
+
+  .light th.sorted {
+    background: #e2e7f9;
+  }
+
+  .light .sort-indicator {
+    color: #435bce;
   }
 
   .light .row-number {
@@ -367,5 +555,12 @@
     border-color: #ded29e;
     color: #756321;
     background: #fffbea;
+  }
+
+  @container (max-width: 540px) {
+    .csv-toolbar label > span,
+    .csv-toolbar button span {
+      display: none;
+    }
   }
 </style>

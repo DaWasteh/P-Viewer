@@ -476,3 +476,127 @@ test("session restore brings back multi-tab splitscreen panes and widths", async
   const rightW = (await panes.nth(1).boundingBox())!.width;
   expect(leftW / (leftW + rightW)).toBeCloseTo(0.3, 1);
 });
+
+test("View mode tables size columns by content so 'E 2' stays on one line and wide tables use available width", async ({ page }) => {
+  await page.setViewportSize({ width: 1600, height: 860 });
+  const markdown = [
+    "# Entgelttabelle",
+    "",
+    "| EG | Tätigkeit | Voraussetzungen |",
+    "| --- | --- | --- |",
+    "| E 1 | Einfache Tätigkeiten, die eine sehr kurze Einweisung erfordern und nach klaren Anweisungen ausgeführt werden. | Keine besondere Berufsausbildung erforderlich, allgemeine Einweisung am Arbeitsplatz. |",
+    "| E 2 | Einfache Tätigkeiten, die über eine bloße Einweisung hinausgehen und eine längere Einarbeitung erfordern. | Gründliche Einarbeitung oder entsprechende praktische Erfahrung im jeweiligen Arbeitsbereich. |",
+    "| E 9a | Selbstständige Leistungen nach gründlichen und vielseitigen Fachkenntnissen in einem größeren Aufgabengebiet. | Abgeschlossene Berufsausbildung sowie mehrjährige einschlägige Berufserfahrung. |",
+    "",
+    "## Breite Übersicht",
+    "",
+    "| Gruppe | Bezeichnung | Monat | Jahr | Zulage | Hinweis |",
+    "| --- | --- | ---: | ---: | ---: | --- |",
+    "| E 2 | Einfache Tätigkeit mit längerer Einarbeitung | 2.550,00 € | 30.600,00 € | 120,00 € | Gilt regulär bei Vollzeitbeschäftigung im Tarifgebiet |",
+    "",
+    "```ts",
+    "const label = 'E 2';",
+    "```",
+  ].join("\n");
+
+  await mockDesktop(page, "tarif.md", markdown);
+  await page.goto("/");
+  await expect(page.getByRole("tab", { name: "tarif.md", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "View", exact: true }).click();
+
+  const tables = page.locator(".markdown-body table");
+  await expect(tables).toHaveCount(2);
+  // Wait for layout pass to mark both tables as content-sized.
+  await expect(tables.nth(0)).toHaveAttribute("data-pviewer-managed", "true");
+  await expect(tables.nth(1)).toHaveAttribute("data-pviewer-managed", "true");
+
+  // Exact visual line-count check: "E 2" in the first column MUST render on 1 single line.
+  const firstTableE2Lines = await tables.nth(0).locator("td", { hasText: /^E 2$/ }).evaluate((cell) => {
+    const range = document.createRange();
+    range.selectNodeContents(cell);
+    const tops = new Set(Array.from(range.getClientRects()).map((rect) => Math.round(rect.top)));
+    return tops.size;
+  });
+  expect(firstTableE2Lines).toBe(1);
+
+  // On a 1600px viewport, the wide 6-column table breaks out past the 860px prose column
+  // to use the available View-mode width, without causing page-level horizontal scroll.
+  const wideTableWidth = (await tables.nth(1).boundingBox())!.width;
+  expect(wideTableWidth).toBeGreaterThan(950);
+  const articleHasHorizontalOverflow = await page
+    .locator(".markdown-preview .article-scroll")
+    .evaluate((el) => el.scrollWidth > el.clientWidth + 1);
+  expect(articleHasHorizontalOverflow).toBe(false);
+
+  // Even in a narrower 880px window, "E 2" still stays on a single line.
+  await page.setViewportSize({ width: 880, height: 860 });
+  await expect
+    .poll(() =>
+      tables.nth(0).locator("td", { hasText: /^E 2$/ }).evaluate((cell) => {
+        const range = document.createRange();
+        range.selectNodeContents(cell);
+        return new Set(Array.from(range.getClientRects()).map((rect) => Math.round(rect.top))).size;
+      }),
+    )
+    .toBe(1);
+
+  // Back to wide viewport: test the "Volle Breite" toggle in the Markdown preview toolbar.
+  await page.setViewportSize({ width: 1600, height: 860 });
+  const beforeBodyWidth = (await page.locator(".markdown-body").boundingBox())!.width;
+  await page.getByRole("button", { name: "Volle Breite", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Volle Breite", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await expect.poll(async () => (await page.locator(".markdown-body").boundingBox())!.width).toBeGreaterThan(beforeBodyWidth + 200);
+
+  // Code blocks offer language badge and a working copy button.
+  await expect(page.locator(".code-block-lang")).toHaveText("ts");
+  await page.locator(".code-block").hover();
+  await expect(page.locator(".code-copy-button")).toBeVisible();
+
+  // Outline highlights the active heading.
+  await expect(page.locator(".outline button.active")).toHaveCount(1);
+
+  // Font zoom shortcuts in Markdown View mode adjust previewFontSize (16 -> 17 -> 16).
+  await page.locator(".markdown-preview .article-scroll").click();
+  await page.keyboard.press("ControlOrMeta+Equal");
+  await expect(page.locator(".markdown-preview")).toHaveCSS("--preview-font-size", "17px");
+  await page.keyboard.press("ControlOrMeta+0");
+  await expect(page.locator(".markdown-preview")).toHaveCSS("--preview-font-size", "16px");
+});
+
+test("View mode supports Ctrl+F search, font zoom shortcuts, and CSV sorting/filtering/wrapping", async ({ page }) => {
+  await mockDesktop(page, "data.csv", "Gruppe,Betrag,Notiz\nE 10,\"1.200,00\",Zehnte Stufe\nE 2,\"900,50\",Zweite Stufe mit längerem Text\nE 1,\"2.500,00\",Erste Stufe\n");
+  await page.goto("/");
+  await expect(page.getByRole("tab", { name: "data.csv", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "View", exact: true }).click();
+  await expect(page.locator(".csv-preview tbody tr")).toHaveCount(3);
+
+  // Click numeric header "Betrag" to sort ascending (900,50 -> 1.200,00 -> 2.500,00).
+  await page.locator(".csv-preview thead th").filter({ hasText: "Betrag" }).locator("button").click();
+  await expect(page.locator(".csv-preview tbody tr").nth(0).locator("td").nth(1)).toHaveText("E 2");
+  await expect(page.locator(".csv-preview tbody tr").nth(2).locator("td").nth(1)).toHaveText("E 1");
+
+  // Filter rows live.
+  await page.getByLabel("Tabelle filtern", { exact: true }).fill("E 2");
+  await expect(page.locator(".csv-preview tbody tr")).toHaveCount(1);
+  await expect(page.locator(".csv-preview .table-stats")).toContainText("1 von 3 Zeilen");
+  await page.getByRole("button", { name: "Filter zurücksetzen" }).click();
+  await expect(page.locator(".csv-preview tbody tr")).toHaveCount(3);
+
+  // Toggle cell wrapping.
+  const wrapBtn = page.getByRole("button", { name: "Umbruch", exact: true });
+  await wrapBtn.click();
+  await expect(wrapBtn).toHaveAttribute("aria-pressed", "true");
+  await expect(page.locator(".csv-preview")).toHaveClass(/wrap-cells/);
+
+  // Font zoom shortcuts in CSV View mode adjust CSV font size (editorFontSize: 14 -> 15 -> 14).
+  await page.locator(".csv-scroll").click();
+  await page.keyboard.press("ControlOrMeta+Equal");
+  await expect(page.locator(".csv-preview")).toHaveCSS("--csv-font-size", "15px");
+  await page.keyboard.press("ControlOrMeta+0");
+  await expect(page.locator(".csv-preview")).toHaveCSS("--csv-font-size", "14px");
+
+  // Ctrl+F in View mode switches to Split and opens the search widget.
+  await page.keyboard.press("ControlOrMeta+f");
+  await expect(page.getByRole("button", { name: "Split", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByLabel("Suchen", { exact: true })).toBeFocused();
+});

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { rememberScroll } from "./scrollMemory";
-  import { onMount, onDestroy } from "svelte";
+  import { onMount, onDestroy, tick } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import {
     AlertTriangle,
@@ -14,6 +14,7 @@
   import "katex/dist/katex.min.css";
   import PdfViewer from "./PdfViewer.svelte";
   import { renderLatexLive } from "./latex";
+  import { invalidateTableMeasurements, layoutTables } from "./tableLayout";
 
   interface LatexEngineInfo {
     id: string;
@@ -38,15 +39,49 @@
     fileName: string;
     theme?: "dark" | "light";
     fontSize?: number;
+    wideMode?: boolean;
     scrollMemory?: { top: number };
   }
 
-  let { content, path, fileName, theme = "dark", fontSize = 16, scrollMemory }: Props = $props();
+  let { content, path, fileName, theme = "dark", fontSize = 16, wideMode = false, scrollMemory }: Props = $props();
 
   let viewMode = $state<"live" | "pdf">("live");
   let liveHtml = $state("");
   let liveWarnings = $state<string[]>([]);
   let liveError = $state("");
+  let latexArticle = $state.raw<HTMLElement | null>(null);
+  let latexLayoutFrame = 0;
+
+  function scheduleLatexTableLayout(invalidate = false): void {
+    if (!latexArticle) return;
+    if (invalidate) invalidateTableMeasurements(latexArticle);
+    cancelAnimationFrame(latexLayoutFrame);
+    latexLayoutFrame = requestAnimationFrame(() => {
+      if (latexArticle) layoutTables(latexArticle, { allowBreakout: false });
+    });
+  }
+
+  $effect(() => {
+    const articleEl = latexArticle;
+    if (!articleEl) return;
+    const observer = new ResizeObserver(() => scheduleLatexTableLayout(false));
+    observer.observe(articleEl);
+    return () => {
+      cancelAnimationFrame(latexLayoutFrame);
+      observer.disconnect();
+    };
+  });
+
+  $effect(() => {
+    liveHtml;
+    wideMode;
+    if (latexArticle) void tick().then(() => scheduleLatexTableLayout(false));
+  });
+
+  $effect(() => {
+    fontSize;
+    if (latexArticle) scheduleLatexTableLayout(true);
+  });
   let engines = $state<LatexEngineInfo[]>([]);
   let selectedEngine = $state("auto");
   let enginesChecked = $state(false);
@@ -137,7 +172,7 @@
   }
 </script>
 
-<div class:light={theme === "light"} class="latex-preview">
+<div class:light={theme === "light"} class:wide={wideMode} class="latex-preview">
   <div class="latex-toolbar">
     <div class="view-switch" aria-label="LaTeX-Vorschaumodus">
       <button
@@ -196,7 +231,7 @@
           </div>
         {:else if content.trim()}
           <!-- Plain source is escaped by latex.ts; KaTeX runs with trust disabled. -->
-          <article class="latex-document" style={`--latex-font-size: ${fontSize}px`}>
+          <article class="latex-document" bind:this={latexArticle} style={`--latex-font-size: ${fontSize}px`}>
             {@html liveHtml}
           </article>
           {#if liveWarnings.length > 0}
@@ -420,7 +455,7 @@
     min-height: calc(100% - 44px);
     margin: 22px auto;
     padding: 52px clamp(28px, 7vw, 76px) 90px;
-    overflow-wrap: anywhere;
+    overflow-wrap: break-word;
     border: 1px solid #303541;
     color: #d8dbe3;
     background: #1b1e25;
@@ -428,6 +463,10 @@
     font-family: Georgia, "Times New Roman", serif;
     font-size: var(--latex-font-size);
     line-height: 1.65;
+  }
+
+  .latex-preview.wide .latex-document {
+    width: calc(100% - 48px);
   }
 
   .latex-document :global(.latex-title) {
@@ -543,8 +582,7 @@
   }
 
   .latex-document :global(table) {
-    width: max-content;
-    min-width: 45%;
+    width: 100%;
     border-spacing: 0;
     border-collapse: collapse;
   }
@@ -553,6 +591,9 @@
   .latex-document :global(th) {
     padding: 0.4em 0.65em;
     border: 1px solid #3a404c;
+    vertical-align: top;
+    overflow-wrap: break-word;
+    word-break: normal;
   }
 
   .latex-document :global(th) {

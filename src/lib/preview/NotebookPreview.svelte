@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import { rememberScroll } from "./scrollMemory";
   import { Eye, EyeOff, Hash } from "@lucide/svelte";
   import "katex/dist/katex.min.css";
@@ -6,21 +7,61 @@
   import "./markdown-body.css";
   import { renderNotebookMarkdown, renderNotebookLatex } from "./notebookRendering";
   import { parseNotebook, type NotebookDocument, type NotebookOutput } from "./notebook";
+  import { invalidateTableMeasurements, layoutTables } from "./tableLayout";
 
   interface Props {
     content: string;
     fileName: string;
     fontSize?: number;
     theme?: "dark" | "light";
+    wideMode?: boolean;
     scrollMemory?: { top: number };
   }
 
-  let { content, fileName, fontSize = 16, theme = "dark", scrollMemory }: Props = $props();
+  let { content, fileName, fontSize = 16, theme = "dark", wideMode = false, scrollMemory }: Props = $props();
 
   let notebook = $state<NotebookDocument | null>(null);
   let parseError = $state("");
   let showOutputs = $state(true);
   let showCounts = $state(true);
+  let cellsHost = $state<HTMLDivElement | null>(null);
+  let layoutFrame = 0;
+
+  function scheduleTableLayout(invalidate = false): void {
+    if (!cellsHost) return;
+    if (invalidate) invalidateTableMeasurements(cellsHost);
+    cancelAnimationFrame(layoutFrame);
+    layoutFrame = requestAnimationFrame(() => {
+      if (!cellsHost) return;
+      for (const body of cellsHost.querySelectorAll<HTMLElement>(".markdown-body")) {
+        layoutTables(body, { allowBreakout: false });
+      }
+    });
+  }
+
+  $effect(() => {
+    const host = cellsHost;
+    if (!host) return;
+    const observer = new ResizeObserver(() => scheduleTableLayout(false));
+    observer.observe(host);
+    return () => {
+      cancelAnimationFrame(layoutFrame);
+      observer.disconnect();
+    };
+  });
+
+  $effect(() => {
+    notebook;
+    showOutputs;
+    showCounts;
+    wideMode;
+    if (cellsHost) void tick().then(() => scheduleTableLayout(false));
+  });
+
+  $effect(() => {
+    fontSize;
+    if (cellsHost) scheduleTableLayout(true);
+  });
 
   const codeCellCount = $derived(notebook?.cells.filter((cell) => cell.type === "code").length ?? 0);
 
@@ -81,7 +122,7 @@
   }
 </script>
 
-<div class:light={theme === "light"} class="notebook-preview" style={`--preview-font-size: ${fontSize}px`}>
+<div class:light={theme === "light"} class:wide={wideMode} class="notebook-preview" style={`--preview-font-size: ${fontSize}px`}>
   <div class="preview-toolbar">
     <button class:active={showOutputs} aria-pressed={showOutputs} title="Zellenausgaben ein-/ausblenden" onclick={() => (showOutputs = !showOutputs)}>
       {#if showOutputs}<Eye size={15} aria-hidden="true" />{:else}<EyeOff size={15} aria-hidden="true" />{/if}
@@ -105,7 +146,7 @@
         <span>{parseError}</span>
       </div>
     {:else if notebook}
-      <div class="cells">
+      <div class="cells" bind:this={cellsHost}>
         {#if notebook.truncatedCells}
           <div class="notebook-notice" role="status">Nur die ersten {notebook.cells.length} Zellen werden dargestellt.</div>
         {/if}
@@ -228,6 +269,10 @@
     margin: 0 auto;
     padding: 28px 0 110px;
     font-size: var(--preview-font-size);
+  }
+
+  .notebook-preview.wide .cells {
+    width: calc(100% - 40px);
   }
 
   .notebook-notice,

@@ -27,6 +27,7 @@
     onContentChange: (content: string) => void;
     onCursorChange: (position: { line: number; column: number; selected: number }) => void;
     onOpenPath: (path: string) => void;
+    onWideModeChange: (wide: boolean) => void;
     onRetryRestore: () => void;
     onLocateRestore: () => void;
     onCloseTab: () => void;
@@ -53,6 +54,7 @@
     onContentChange,
     onCursorChange,
     onOpenPath,
+    onWideModeChange,
     onRetryRestore,
     onLocateRestore,
     onCloseTab,
@@ -258,9 +260,11 @@
             theme={activeTheme}
             editorFontSize={settings.editorFontSize}
             previewFontSize={settings.previewFontSize}
+            previewWideMode={settings.previewWideMode}
             wordWrap={settings.wordWrap}
             scrollMemory={previewScrollMemory}
             {onOpenPath}
+            {onWideModeChange}
           />
         {/key}
       </div>
@@ -314,10 +318,12 @@
               theme={activeTheme}
               editorFontSize={settings.editorFontSize}
               previewFontSize={settings.previewFontSize}
+              previewWideMode={settings.previewWideMode}
               wordWrap={settings.wordWrap}
               scrollMemory={previewScrollMemory}
               sync={previewSync}
               {onOpenPath}
+              {onWideModeChange}
             />
           {/key}
         </div>

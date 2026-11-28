@@ -30,6 +30,7 @@ export interface AppSettings {
   extensionViewModes: Record<string, ViewMode>;
   editorFontSize: number;
   previewFontSize: number;
+  previewWideMode: boolean;
   iconSize: number;
   wordWrap: boolean;
   spellcheck: boolean;
@@ -58,6 +59,7 @@ export const DEFAULT_SETTINGS: AppSettings = Object.freeze({
   extensionViewModes: {},
   editorFontSize: 14,
   previewFontSize: 16,
+  previewWideMode: false,
   iconSize: 17,
   wordWrap: true,
   spellcheck: true,
@@ -97,6 +99,10 @@ export function normalizeSettings(value: unknown): AppSettings {
       32,
       DEFAULT_SETTINGS.previewFontSize,
     ),
+    previewWideMode:
+      typeof source.previewWideMode === "boolean"
+        ? source.previewWideMode
+        : DEFAULT_SETTINGS.previewWideMode,
     iconSize: clampNumber(source.iconSize, 12, 26, DEFAULT_SETTINGS.iconSize),
     wordWrap:
       typeof source.wordWrap === "boolean"

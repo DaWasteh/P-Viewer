@@ -104,3 +104,30 @@ textarea:focus:not(:focus-visible) {
   color: #fff;
   background: #5267d9;
 }
+
+/* Temporary classes used synchronously during content-aware table column measurement. */
+table.table-measuring-max {
+  width: max-content !important;
+  min-width: 0 !important;
+  max-width: none !important;
+  table-layout: auto !important;
+}
+
+table.table-measuring-max th,
+table.table-measuring-max td {
+  white-space: nowrap !important;
+}
+
+table.table-measuring-min {
+  width: 1px !important;
+  min-width: 0 !important;
+  max-width: none !important;
+  table-layout: auto !important;
+}
+
+table.table-measuring-min th,
+table.table-measuring-min td {
+  white-space: normal !important;
+  overflow-wrap: normal !important;
+  word-break: normal !important;
+}

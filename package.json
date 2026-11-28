@@ -1,6 +1,6 @@
 {
   "name": "p-viewer",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "A fast, focused cross-platform editor and document viewer.",
   "type": "module",
   "scripts": {

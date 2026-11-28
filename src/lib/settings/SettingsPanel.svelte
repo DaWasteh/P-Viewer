@@ -9,6 +9,7 @@
     ArchiveRestore,
     PanelTop,
     LoaderCircle,
+    Maximize2,
     Monitor,
     Moon,
     RotateCcw,
@@ -243,6 +244,18 @@
             </button>
           {/each}
         </div>
+        <label class="toggle-setting">
+          <span class="toggle-copy">
+            <span class="setting-label"><Maximize2 size={15} aria-hidden="true" /> Volle Breite in der Leseansicht</span>
+            <small>Nutzt für Text, Markdown, Notebooks und LaTeX die gesamte Fensterbreite. Breite Tabellen erweitern sich auch bei normaler Lesebreite automatisch.</small>
+          </span>
+          <input
+            type="checkbox"
+            checked={settings.previewWideMode}
+            onchange={(event) => update("previewWideMode", event.currentTarget.checked)}
+          />
+          <span class="switch" aria-hidden="true"></span>
+        </label>
       </fieldset>
 
       <fieldset>
@@ -657,6 +670,7 @@
     display: grid;
     grid-template-columns: repeat(3, 1fr);
     gap: 7px;
+    margin-bottom: 12px;
   }
 
   .theme-options button {

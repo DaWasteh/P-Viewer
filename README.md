@@ -5,7 +5,7 @@ P-Viewer ist ein schneller, fokussierter Desktop-Editor und Dokumentbetrachter f
 [![Tests](https://github.com/DaWasteh/P-Viewer/actions/workflows/tests.yml/badge.svg)](https://github.com/DaWasteh/P-Viewer/actions/workflows/tests.yml)
 [![Lizenz: MIT](https://img.shields.io/badge/Lizenz-MIT-blue.svg)](LICENSE)
 
-Aktuelle Version: **`v0.2.3`**
+Aktuelle Version: **`v0.2.4`**
 
 ## Funktionsumfang
 
@@ -23,9 +23,9 @@ Aktuelle Version: **`v0.2.3`**
 - **Single-Instance & mehrere Fenster:** Extern geöffnete Dateien landen als Tab im zuletzt genutzten Fenster. Tabs lassen sich per Drag-and-drop zwischen Fenstern verschieben oder in ein neues Fenster herausziehen.
 
 ### Dokumentvorschauen
-- **Markdown:** GFM, Gliederung, Folding, Tabellen, Aufgabenlisten, Fußnoten, Callouts, Code-Highlighting, KaTeX-Mathematik, sanitisiertes GitHub-HTML und quellzeilengenaue Scroll-Synchronisation in der Split-Ansicht.
+- **Markdown:** GFM, Gliederung mit aktiver Abschnittsmarkierung, Folding, inhaltsbewusste Tabellenbreiten mit automatischer Anpassung an die verfügbare Fensterbreite, Umschalter für **Volle Breite**, Kopier-Schaltfläche für Codeblöcke, Aufgabenlisten, Fußnoten, Callouts, Code-Highlighting, KaTeX-Mathematik, sanitisiertes GitHub-HTML und quellzeilengenaue Scroll-Synchronisation in der Split-Ansicht.
 - **HTML / XHTML:** Sichere, statische Iframe-Vorschau als Standard (ohne Skripte oder externe Requests); optional nach Warnung eine isolierte vollständige Vorschau im eigenen WebView.
-- **Daten & Code:** Einklappbare JSON-/JSONC-/JSON5-/JSONL-Strukturansicht, CSV-/TSV-Tabelle mit automatischer Trennzeichenerkennung, Jupyter-Notebooks (Markdown, Code und sichere Ausgaben) und sandboxed SVG-Ansicht mit Zoom.
+- **Daten & Code:** Einklappbare JSON-/JSONC-/JSON5-/JSONL-Strukturansicht, CSV-/TSV-Tabelle mit automatischer Trennzeichenerkennung, Spaltensortierung, Live-Filter und Zeilenumbruch, Jupyter-Notebooks (Markdown, Code und sichere Ausgaben) und sandboxed SVG-Ansicht mit Zoom.
 - **LaTeX:** Gebündelte, offlinefähige Live-Vorschau mit KaTeX sowie optionaler PDF-Build über eine lokale TeX-Distribution (`latexmk`, Tectonic, `pdflatex`, `xelatex`, `lualatex`).
 - **Bilder & PDF:** Schreibgeschützte Ansicht für PNG, JPEG, GIF, WebP, BMP, ICO, AVIF und PDF (Signaturprüfung statt Textdecodierung).
 
@@ -45,6 +45,7 @@ Aktuelle Version: **`v0.2.3`**
 | Edit / View / Split | `Strg+Umschalt+E` / `R` / `P` | `Cmd+Umschalt+E` / `R` / `P` |
 | Tab-Splitscreen (nebeneinander) | `Strg+\` | `Cmd+\` |
 | Suchen / Ersetzen / Mehrfach ersetzen | `Strg+F` / `Strg+H` / `Strg+Umschalt+H` | `Cmd+F` / `Cmd+Alt+F` / `Cmd+Umschalt+H` |
+| Schriftgröße vergrößern / verkleinern / zurücksetzen | `Strg++` / `Strg+-` / `Strg+0` | `Cmd++` / `Cmd+-` / `Cmd+0` |
 | Einstellungen / Updates | `Strg+,` / `Strg+Umschalt+U` | `Cmd+,` / `Cmd+Umschalt+U` |
 
 ## Installation & Start

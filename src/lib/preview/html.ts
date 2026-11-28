@@ -296,11 +296,11 @@ function previewThemeCss(theme: "dark" | "light", fontSize: number): string {
   return `
 :root { color-scheme: ${theme}; font-family: system-ui, sans-serif; font-size: ${safeFontSize}px; }
 html, body { min-height: 100%; }
-body { box-sizing: border-box; margin: 0; padding: 1rem; color: ${foreground}; background: ${background}; overflow-wrap: anywhere; }
+body { box-sizing: border-box; margin: 0; padding: 1rem; color: ${foreground}; background: ${background}; overflow-wrap: break-word; }
 *, *::before, *::after { box-sizing: inherit; }
 img { max-width: 100%; height: auto; }
 table { max-width: 100%; border-collapse: collapse; }
-th, td { padding: 0.35rem 0.5rem; border: 1px solid ${border}; }
+th, td { padding: 0.35rem 0.5rem; border: 1px solid ${border}; vertical-align: top; overflow-wrap: break-word; word-break: normal; }
 pre { max-width: 100%; overflow: auto; white-space: pre-wrap; }
 a { color: inherit; text-decoration: underline dotted; }
 @media (prefers-reduced-motion: reduce) {

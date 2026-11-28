@@ -14,12 +14,14 @@
     theme?: "dark" | "light";
     editorFontSize?: number;
     previewFontSize?: number;
+    previewWideMode?: boolean;
     wordWrap?: boolean;
     /** Scroll offset of the tab's preview, kept across tab switches and restarts. */
     scrollMemory?: { top: number };
     /** Editor ↔ preview synchronisation; only the Markdown preview takes part. */
     sync?: PreviewSyncController;
     onOpenPath?: (path: string) => void;
+    onWideModeChange?: (wide: boolean) => void;
   }
 
   let {
@@ -31,10 +33,12 @@
     theme = "dark",
     editorFontSize = 14,
     previewFontSize = 16,
+    previewWideMode = false,
     wordWrap = true,
     scrollMemory,
     sync,
     onOpenPath = () => undefined,
+    onWideModeChange = () => undefined,
   }: Props = $props();
 
   let SpecializedPreview = $state.raw<Component<any> | null>(null);
@@ -100,7 +104,9 @@
       {path}
       {binary}
       {theme}
+      wideMode={previewWideMode}
       {onOpenPath}
+      {onWideModeChange}
       {scrollMemory}
       sync={fileType.kind === "markdown" ? sync : undefined}
       fontSize={PROSE_KINDS.has(fileType.kind) ? previewFontSize : editorFontSize}
@@ -131,7 +137,7 @@
     />
   </div>
 {:else}
-  <div class:light={theme === "light"} class:monospace={/\.(?:log|srt|vtt|ass|ssa|sha256|md5|pem|crt|csr|pub|asc|sln)$/i.test(fileName)} class="text-preview" use:rememberScroll={scrollMemory}>
+  <div class:light={theme === "light"} class:wide={previewWideMode} class:monospace={/\.(?:log|srt|vtt|ass|ssa|sha256|md5|pem|crt|csr|pub|asc|sln)$/i.test(fileName)} class="text-preview" use:rememberScroll={scrollMemory}>
     {#if content}
       <pre style={`font-size: ${previewFontSize}px`}>{content}</pre>
     {:else}
@@ -234,9 +240,13 @@
     overflow-wrap: anywhere;
   }
 
-  /* Logs, subtitles, checksums and PEM blocks are column oriented and read better in a monospace face. */
+  .text-preview.wide pre,
   .text-preview.monospace pre {
     width: calc(100% - 48px);
+  }
+
+  /* Logs, subtitles, checksums and PEM blocks are column oriented and read better in a monospace face. */
+  .text-preview.monospace pre {
     font-family: var(--font-mono);
     font-size: 0.92em;
     line-height: 1.6;

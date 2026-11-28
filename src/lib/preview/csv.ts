@@ -173,3 +173,73 @@ export function parseCsv(
 export function isNumericValue(value: string): boolean {
   return /^\s*[-+]?(?:\d{1,3}(?:[.,\s]\d{3})*|\d+)(?:[.,]\d+)?(?:\s*%|(?:[eE][-+]?\d+))?\s*$/.test(value);
 }
+
+/** Parses localized CSV numbers (e.g. "1.234,56", "1,234.56", "-12.5", "12 %") for sorting. */
+export function parseCsvNumber(value: string): number | null {
+  const cleaned = value.trim().replace(/\s*%$/, "").replace(/\s+/g, "");
+  if (!cleaned) return null;
+  const lastComma = cleaned.lastIndexOf(",");
+  const lastDot = cleaned.lastIndexOf(".");
+  let normalized = cleaned;
+  if (lastComma >= 0 && lastDot >= 0) {
+    normalized =
+      lastComma > lastDot
+        ? cleaned.replace(/\./g, "").replace(",", ".")
+        : cleaned.replace(/,/g, "");
+  } else if (lastComma >= 0) {
+    const commaCount = (cleaned.match(/,/g) ?? []).length;
+    normalized = commaCount > 1 ? cleaned.replace(/,/g, "") : cleaned.replace(",", ".");
+  } else if (lastDot >= 0) {
+    const dotCount = (cleaned.match(/\./g) ?? []).length;
+    if (dotCount > 1) normalized = cleaned.replace(/\./g, "");
+  }
+  const parsed = Number(normalized);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+export interface IndexedCsvRow {
+  /** 0-based index inside the table's body rows. */
+  index: number;
+  cells: string[];
+}
+
+/** Filters and optionally sorts CSV rows without mutating the parsed source rows. */
+export function queryCsvRows(
+  rows: readonly string[][],
+  options: {
+    filter?: string;
+    sortColumn?: number | null;
+    sortDirection?: "asc" | "desc";
+    numeric?: boolean;
+  } = {},
+): IndexedCsvRow[] {
+  const needle = (options.filter ?? "").trim().toLowerCase();
+  let entries: IndexedCsvRow[] = rows.map((cells, index) => ({ index, cells }));
+  if (needle) {
+    entries = entries.filter((entry) =>
+      entry.cells.some((cell) => cell.toLowerCase().includes(needle)),
+    );
+  }
+
+  const column = options.sortColumn;
+  if (column !== null && column !== undefined && column >= 0) {
+    const sign = options.sortDirection === "desc" ? -1 : 1;
+    const numeric = Boolean(options.numeric);
+    entries = [...entries].sort((left, right) => {
+      const a = (left.cells[column] ?? "").trim();
+      const b = (right.cells[column] ?? "").trim();
+      // Empty cells always sort to the end regardless of direction.
+      if (!a && !b) return left.index - right.index;
+      if (!a) return 1;
+      if (!b) return -1;
+      if (numeric) {
+        const na = parseCsvNumber(a);
+        const nb = parseCsvNumber(b);
+        if (na !== null && nb !== null && na !== nb) return (na - nb) * sign;
+      }
+      const compared = a.localeCompare(b, "de", { numeric: true, sensitivity: "base" });
+      return compared !== 0 ? compared * sign : left.index - right.index;
+    });
+  }
+  return entries;
+}

@@ -1830,6 +1830,28 @@
     settings = next;
   }
 
+  function adjustFontZoom(direction: -1 | 0 | 1): void {
+    if (binaryDocument) return;
+    const kind = document.fileType.kind;
+    const usesPreviewFont =
+      kind === "markdown" || kind === "latex" || kind === "notebook" || kind === "text";
+    const adjustEditor = mode === "edit" || mode === "split" || (mode === "view" && !usesPreviewFont);
+    const adjustPreview = mode === "split" || (mode === "view" && usesPreviewFont);
+    const nextEditor = adjustEditor
+      ? direction === 0
+        ? DEFAULT_SETTINGS.editorFontSize
+        : Math.min(28, Math.max(10, settings.editorFontSize + direction))
+      : settings.editorFontSize;
+    const nextPreview = adjustPreview
+      ? direction === 0
+        ? DEFAULT_SETTINGS.previewFontSize
+        : Math.min(32, Math.max(12, settings.previewFontSize + direction))
+      : settings.previewFontSize;
+    if (nextEditor !== settings.editorFontSize || nextPreview !== settings.previewFontSize) {
+      settings = { ...settings, editorFontSize: nextEditor, previewFontSize: nextPreview };
+    }
+  }
+
   function restoreSettings(): void {
     settings = resetSettings();
   }
@@ -1955,6 +1977,27 @@
       event.preventDefault();
       settingsOpen = false;
       updateOpen = true;
+    } else if (key === "f" && !event.shiftKey && !event.altKey && searchAvailable) {
+      event.preventDefault();
+      void startSearch("find");
+    } else if (isMac && key === "f" && event.altKey && !event.shiftKey && searchAvailable) {
+      event.preventDefault();
+      void startSearch("replace");
+    } else if (key === "h" && event.shiftKey && !event.altKey && searchAvailable) {
+      event.preventDefault();
+      void startSearch("batch");
+    } else if (!isMac && key === "h" && !event.shiftKey && !event.altKey && searchAvailable) {
+      event.preventDefault();
+      void startSearch("replace");
+    } else if (!event.altKey && (event.key === "+" || event.key === "=" || event.code === "NumpadAdd")) {
+      event.preventDefault();
+      adjustFontZoom(1);
+    } else if (!event.altKey && (event.key === "-" || event.code === "NumpadSubtract")) {
+      event.preventDefault();
+      adjustFontZoom(-1);
+    } else if (!event.altKey && !event.shiftKey && (event.key === "0" || event.code === "Numpad0")) {
+      event.preventDefault();
+      adjustFontZoom(0);
     }
   }
 
@@ -2164,6 +2207,7 @@
           onContentChange={(content) => updateTabContent(paneTab.id, content)}
           onCursorChange={(position) => updateCursor(paneTab.id, position)}
           onOpenPath={(path) => void openExternalDocuments([path])}
+          onWideModeChange={(wide) => (settings = { ...settings, previewWideMode: wide })}
           onRetryRestore={() => retryRestoredTab(paneTab.id)}
           onLocateRestore={() => void locateRestoredTab(paneTab.id)}
           onCloseTab={() => void closeTab(paneTab.id)}
