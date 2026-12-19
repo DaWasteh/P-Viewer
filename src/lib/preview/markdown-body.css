@@ -51,7 +51,8 @@
   font-size: 1.05em;
 }
 
-.markdown-body > :first-child {
+.markdown-body > :first-child,
+.markdown-body > .md-chunk:first-child > :first-child {
   margin-top: 0;
 }
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { renderMarkdown, renderMarkdownDocument } from "./markdown";
+import { planMarkdownRender, renderMarkdown, renderMarkdownChunk, renderMarkdownDocument } from "./markdown";
 
 describe("Markdown rendering", () => {
   it("renders GFM tasks, tables and KaTeX math", () => {
@@ -307,5 +307,39 @@ describe("Markdown outline", () => {
       { id: "screenshots", depth: 2, text: "Screenshots" },
       { id: "user-content-setup", depth: 3, text: "Setup" },
     ]);
+  });
+
+  it("chunks large table-and-code documents without breaking fences, headings or source lines", () => {
+    const section = (index: number) => [
+      `## Modell ${index}`,
+      "",
+      "| Schlüssel | Wert |",
+      "|---|---|",
+      ...Array.from({ length: 40 }, (_, row) => `| \`key.${row}\` | \`value_${index}_${row}\` |`),
+      "",
+      "````jinja",
+      "{%- if messages %}",
+      "```",
+      "inner backticks stay inside 4-backtick fence",
+      "```",
+      "{%- endif %}",
+      "````",
+      "",
+    ].join("\n");
+    // Duplicate heading name at start and end verifies shared slug deduplication across chunks.
+    const large = `# Übersicht\n\n${Array.from({ length: 45 }, (_, i) => section(i % 2 === 0 ? 1 : i)).join("\n")}`;
+    const plan = planMarkdownRender(large);
+    expect(plan.mode).toBe("chunked");
+    if (plan.mode !== "chunked") return;
+    expect(plan.chunks.length).toBeGreaterThan(3);
+    expect(plan.initialHeadings[0]).toMatchObject({ id: "übersicht", depth: 1, chunkIndex: 0 });
+    expect(new Set(plan.initialHeadings.map((h) => h.id)).size).toBe(plan.initialHeadings.length);
+
+    const slugCounts = new Map<string, number>();
+    const first = renderMarkdownChunk(plan.chunks[0], slugCounts, plan.referenceBlock);
+    expect(first.html).toContain('class="hljs language-jinja"');
+    expect(first.html).toContain("inner backticks stay inside 4-backtick fence");
+    const last = renderMarkdownChunk(plan.chunks[plan.chunks.length - 1], slugCounts, plan.referenceBlock);
+    expect(last.html).toContain(`data-source-start="${plan.chunks[plan.chunks.length - 1].startLine}"`);
   });
 });

@@ -12,6 +12,8 @@ export interface EditorSession {
   view?: EditorView;
   /** Cursor, selection and folds for an editor created without a retained state (session restore, transfer). */
   restore?: TabViewState;
+  /** Bound by `EditorPane` once CodeMirror loads so `+page.svelte` never imports CodeMirror eagerly. */
+  capture?: () => TabViewState | undefined;
 }
 
 export function restoreEditorState(session: EditorSession | undefined, value: string, extensions: Extension): EditorState {

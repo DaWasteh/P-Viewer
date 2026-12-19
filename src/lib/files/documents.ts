@@ -45,7 +45,7 @@ function requireDesktop(): void {
   }
 }
 
-export function defaultLineEnding(): LineEnding {
+function defaultLineEnding(): LineEnding {
   if (typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent)) {
     return "crlf";
   }

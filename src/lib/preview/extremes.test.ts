@@ -1,7 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { countJsonNodes, MAX_JSON_DEPTH, MAX_JSON_NODES, parseJsonDocument } from "./json";
 import { MAX_CSV_CELLS, MAX_CSV_CHARACTERS, parseCsv } from "./csv";
-import { decodeMarkdownFragment, MAX_MARKDOWN_HEADINGS, renderMarkdown, renderMarkdownDocument } from "./markdown";
+import {
+  decodeMarkdownFragment,
+  MAX_MARKDOWN_CHARACTERS,
+  MAX_MARKDOWN_HEADINGS,
+  MAX_MARKDOWN_LINES,
+  renderMarkdown,
+  renderMarkdownDocument,
+} from "./markdown";
 import { parseNotebook, MAX_NOTEBOOK_CELLS } from "./notebook";
 import { renderNotebookLatex, renderNotebookMarkdown } from "./notebookRendering";
 import { MAX_PDF_DIMENSION, MAX_PDF_PAGE_PIXELS, boundedPdfScale } from "./pdfLimits";
@@ -19,9 +26,9 @@ describe("bounded preview complexity", () => {
     expect(parseJsonDocument(`/* ${"[".repeat(1000)} */ {"a":1,}`, "a.jsonc").value).toEqual({ a: 1 });
   });
   it("bounds broad JSON and counts without recursive stack overflow", () => {
-    expect(parseJsonDocument(JSON.stringify(Array(100_000).fill(0)), "a.json").error).toContain("Knoten");
+    expect(parseJsonDocument(JSON.stringify(Array(MAX_JSON_NODES + 5).fill(0)), "a.json").error).toContain("Knoten");
     let value: any = 0;
-    for (let i = 0; i < 20_000; i++) value = [value];
+    for (let i = 0; i < MAX_JSON_NODES + 50; i++) value = [value];
     expect(countJsonNodes(value)).toBe(MAX_JSON_NODES + 1);
   });
   it("reads JSON Lines and NDJSON independently with source-line diagnostics", () => {
@@ -45,9 +52,11 @@ describe("bounded preview complexity", () => {
     expect(parseCsv("x".repeat(MAX_CSV_CHARACTERS + 1)).warning).toContain("begrenzt");
     expect(parseCsv("\n\n", ",").rows).toEqual([]);
   });
-  it("bounds heading-heavy Markdown and caps the outline", () => {
-    expect(() => renderMarkdown("# x\n".repeat(50_000))).toThrow(/begrenzt/);
-    expect(renderMarkdownDocument("# x\n".repeat(400)).headings).toHaveLength(MAX_MARKDOWN_HEADINGS);
+  it("bounds oversized or pathological Markdown and caps the outline", () => {
+    expect(() => renderMarkdown("a".repeat(MAX_MARKDOWN_CHARACTERS + 1))).toThrow(/begrenzt/);
+    expect(() => renderMarkdown("\n".repeat(MAX_MARKDOWN_LINES))).toThrow(/begrenzt/);
+    expect(() => renderMarkdown("[".repeat(5_000))).toThrow(/komplex/);
+    expect(renderMarkdownDocument("# x\n".repeat(MAX_MARKDOWN_HEADINGS + 100)).headings).toHaveLength(MAX_MARKDOWN_HEADINGS);
     expect(decodeMarkdownFragment("%ZZ")).toBe("%ZZ");
     expect(decodeMarkdownFragment("h%C3%A4llo")).toBe("hällo");
   });

@@ -294,7 +294,7 @@ pub(crate) fn read_bounded_file(path: &Path, limit: u64) -> Result<Vec<u8>, Stri
             "Die Datei überschreitet das Größenlimit von {limit} Bytes."
         ));
     }
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
     file.take(limit + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| format!("Datei kann nicht gelesen werden: {error}"))?;

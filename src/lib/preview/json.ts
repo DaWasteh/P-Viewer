@@ -5,8 +5,8 @@ import { extensionOf, fileNameFromPath } from "$lib/files/fileTypes";
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | JsonValue[] | { [key: string]: JsonValue };
 export type JsonDialect = "json" | "jsonc" | "json5" | "jsonl";
-export const MAX_JSON_CHARACTERS = 2_000_000;
-export const MAX_JSON_NODES = 5_000;
+const MAX_JSON_CHARACTERS = 10_000_000;
+export const MAX_JSON_NODES = 100_000;
 export const MAX_JSON_DEPTH = 64;
 
 export interface JsonParseResult {
@@ -95,7 +95,7 @@ const ERROR_MESSAGES: Record<number, string> = {
   16: "Ungültiges Zeichen",
 };
 
-export function describeJsonError(content: string, error: ParseError, dialect: JsonDialect): string {
+function describeJsonError(content: string, error: ParseError, dialect: JsonDialect): string {
   const trailingComma =
     (error.error === PROPERTY_NAME_EXPECTED || error.error === VALUE_EXPECTED) &&
     /,\s*$/.test(content.slice(Math.max(0, error.offset - 64), error.offset));
@@ -105,21 +105,38 @@ export function describeJsonError(content: string, error: ParseError, dialect: J
   return ERROR_MESSAGES[error.error] ?? `Syntaxfehler (${error.error})`;
 }
 
+function skipString(content: string, start: number, quote: string): number {
+  for (let i = start + 1; i < content.length; i += 1) {
+    if (content[i] === "\\") i += 1;
+    else if (content[i] === quote) return i;
+  }
+  return content.length;
+}
+
+function skipComment(content: string, start: number, block: boolean): number {
+  if (block) {
+    const end = content.indexOf("*/", start + 2);
+    return end < 0 ? content.length : end + 1;
+  }
+  const nl = content.indexOf("\n", start + 2);
+  const cr = content.indexOf("\r", start + 2);
+  if (nl < 0) return cr < 0 ? content.length : cr;
+  return cr < 0 ? nl : Math.min(nl, cr);
+}
+
 // Guard nesting before recursive third-party parsers run. Ignore strings/comments.
 function guardSource(content: string): void {
-  if (content.length > MAX_JSON_CHARACTERS) throw new Error("JSON-Vorschau auf 2 Millionen Zeichen begrenzt. Der vollständige Quelltext bleibt im Editor verfügbar.");
+  if (content.length > MAX_JSON_CHARACTERS) throw new Error("JSON-Vorschau auf 10 Millionen Zeichen begrenzt. Der vollständige Quelltext bleibt im Editor verfügbar.");
   let depth = 0;
-  let quote = "";
-  let comment = "";
   for (let i = 0; i < content.length; i += 1) {
-    const c = content[i], next = content[i + 1];
-    if (comment === "//") { if (c === "\n" || c === "\r") comment = ""; continue; }
-    if (comment === "/*") { if (c === "*" && next === "/") { comment = ""; i += 1; } continue; }
-    if (quote) { if (c === "\\") i += 1; else if (c === quote) quote = ""; continue; }
-    if (c === '"' || c === "'") quote = c;
-    else if (c === "/" && (next === "/" || next === "*")) { comment = c + next; i += 1; }
-    else if (c === "[" || c === "{") { if (++depth > MAX_JSON_DEPTH) throw new Error(`JSON-Vorschau auf ${MAX_JSON_DEPTH} Verschachtelungsebenen begrenzt.`); }
-    else if (c === "]" || c === "}") depth -= 1;
+    const c = content[i];
+    if (c === '"' || c === "'") { i = skipString(content, i, c); continue; }
+    if (c === "/" && (content[i + 1] === "/" || content[i + 1] === "*")) { i = skipComment(content, i, content[i + 1] === "*"); continue; }
+    if (c === "[" || c === "{") {
+      if (++depth > MAX_JSON_DEPTH) throw new Error(`JSON-Vorschau auf ${MAX_JSON_DEPTH} Verschachtelungsebenen begrenzt.`);
+    } else if (c === "]" || c === "}") {
+      depth -= 1;
+    }
   }
 }
 

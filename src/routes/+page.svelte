@@ -1,36 +1,19 @@
 <script lang="ts">
   import { onMount, tick, untrack } from "svelte";
-  import { captureEditorView, type EditorSession } from "$lib/editor/session";
+  import type { EditorSession } from "$lib/editor/session";
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import type { Window as TauriWindow } from "@tauri-apps/api/window";
-  import {
-    AppWindow,
-    CircleArrowUp,
-    Columns2,
-    ArrowDownUp,
-    ChevronDown,
-    Eye,
-    FileOutput,
-    FilePlus2,
-    FileText,
-    FolderOpen,
-    Pencil,
-    Save,
-    Search,
-    Settings2,
-    SquareSplitHorizontal,
-  } from "@lucide/svelte";
-  import { openBatch, openFind, openReplacePanel } from "$lib/editor/findReplace";
-  import ContextMenu, { type MenuEntry } from "$lib/ContextMenu.svelte";
+  import { FileText, FolderOpen } from "@lucide/svelte";
+  import type { MenuEntry } from "$lib/ContextMenu.svelte";
   import DocumentPane from "$lib/files/DocumentPane.svelte";
   import DocumentTabs, { type TabDropPoint } from "$lib/files/DocumentTabs.svelte";
-  import CloseTabsDialog, {
-    type BulkChoice,
-    type CloseDialogRequest,
-    type ReviewChoice,
-  } from "$lib/files/CloseTabsDialog.svelte";
-  import FileTypeSelector from "$lib/files/FileTypeSelector.svelte";
+  import type { BulkChoice, CloseDialogRequest, ReviewChoice } from "$lib/files/CloseTabsDialog.svelte";
+  import { resolveWorkspaceShortcut, type ShortcutAction } from "$lib/workspace/shortcuts";
+  import { buildTabMenu } from "$lib/workspace/tabMenu";
+  import WorkspaceOverlays from "$lib/workspace/WorkspaceOverlays.svelte";
+  import WorkspaceStatusbar from "$lib/workspace/WorkspaceStatusbar.svelte";
+  import WorkspaceToolbar from "$lib/workspace/WorkspaceToolbar.svelte";
   import {
     MAX_SPLIT_PANES,
     MIN_PANE_WEIGHT,
@@ -44,6 +27,7 @@
     setPanePairLeftWeight,
     type WorkspacePane,
   } from "$lib/files/splitLayout";
+  import { beginHorizontalResize, parseDividerKey } from "$lib/files/resize";
   import {
     chooseAndOpenDocument,
     confirmDiscardChanges,
@@ -55,12 +39,10 @@
     saveDocument,
   } from "$lib/files/documents";
   import { currentRuntimeInfo } from "$lib/debug/runtime";
-  import { countLines, countWords, detectFileType } from "$lib/files/fileTypes";
+  import { detectFileType } from "$lib/files/fileTypes";
   import {
-    bulkCloseTargets,
     clampSplitRatio,
     documentIsDirty,
-    extensionOfName,
     findTabByPath,
     insertionIndex,
     isPristineUntitled,
@@ -76,11 +58,11 @@
     setTabPinned,
     sortTabs,
     tabIsDirty,
-    type BulkClose,
     type DocumentTab,
     type TabMove,
     type TabNotice,
     type TabSort,
+    type TabTransfer,
     type TabViewState,
   } from "$lib/files/tabs";
   import {
@@ -97,10 +79,9 @@
     type WindowSession,
   } from "$lib/files/session";
   import type { OpenDocument, ViewMode } from "$lib/files/types";
+  import { loadEditorPane, preloadPreviewForFileName } from "$lib/preview/previewLoader";
   import type { SyncMode } from "$lib/preview/sync";
   import { APP_VERSION } from "$lib/version";
-  import SettingsPanel from "$lib/settings/SettingsPanel.svelte";
-  import UpdatePanel from "$lib/update/UpdatePanel.svelte";
   import {
     DEFAULT_SETTINGS,
     loadSettings,
@@ -318,6 +299,7 @@
   // user never sees a blank or wrongly themed frame; Rust shows it anyway after
   // a timeout, so a slow document only delays the reveal, never blocks it.
   let startupPulled = $state(!desktop);
+  const workspaceReady = $derived(!desktop || (settingsReady && startupPulled));
   let revealed = false;
   $effect(() => {
     if (!desktop || revealed) return;
@@ -357,8 +339,6 @@
       readOnly: Boolean(tab.document.readOnly),
     })),
   );
-  const lineCount = $derived(countLines(document.content));
-  const wordCount = $derived(countWords(document.content));
   const activeTheme = $derived(
     settings.theme === "system" ? (systemDark ? "dark" : "light") : settings.theme,
   );
@@ -407,8 +387,16 @@
       setMode("split");
       await tick();
     }
-    const view = editorSessions.get(sessionKey(activeTab))?.view;
+    let view = editorSessions.get(sessionKey(activeTab))?.view;
+    if (!view) {
+      // EditorPane may be loading lazily after switching out of View mode.
+      for (let attempt = 0; attempt < 20 && !view; attempt += 1) {
+        await new Promise((resolve) => window.setTimeout(resolve, 15));
+        view = editorSessions.get(sessionKey(activeTab))?.view;
+      }
+    }
     if (!view) return;
+    const { openBatch, openFind, openReplacePanel } = await import("$lib/editor/findReplace");
     view.focus();
     if (kind === "find") openFind(view);
     else if (kind === "replace") openReplacePanel(view);
@@ -509,17 +497,8 @@
     }
   });
 
-  onMount(() => {
-    runtimeInfo = currentRuntimeInfo();
-    const media = window.matchMedia("(prefers-color-scheme: dark)");
-    const updateSystemTheme = () => (systemDark = media.matches);
-    updateSystemTheme();
-    if (typeof media.addEventListener === "function") {
-      media.addEventListener("change", updateSystemTheme);
-    } else {
-      media.addListener(updateSystemTheme);
-    }
-
+  // Start loading settings as early as possible (before mount finishes) to overlap IPC with DOM creation.
+  if (typeof window !== "undefined") {
     settingsLoadPromise = loadSettings()
       .then((loaded) => {
         settings = loaded;
@@ -531,6 +510,18 @@
       .finally(() => {
         settingsReady = true;
       });
+  }
+
+  onMount(() => {
+    runtimeInfo = currentRuntimeInfo();
+    const media = window.matchMedia("(prefers-color-scheme: dark)");
+    const updateSystemTheme = () => (systemDark = media.matches);
+    updateSystemTheme();
+    if (typeof media.addEventListener === "function") {
+      media.addEventListener("change", updateSystemTheme);
+    } else {
+      media.addListener(updateSystemTheme);
+    }
 
     return () => {
       if (typeof media.removeEventListener === "function") {
@@ -541,86 +532,80 @@
     };
   });
 
+  async function handleNativeCloseRequest(event: { preventDefault: () => void }): Promise<void> {
+    if (windowCloseApproved) { await finalizeSession(false); return; }
+    if (busy || installingUpdate) { event.preventDefault(); return; }
+    const dirtyNames = tabs.filter((tab) => tabIsDirty(tab)).map((tab) => tab.document.name);
+    if (dirtyNames.length === 0) { await finalizeSession(false); return; }
+    event.preventDefault();
+    busy = true;
+    try {
+      if (await confirmDiscardDocuments(dirtyNames)) {
+        await finalizeSession(true);
+        await appWindow?.destroy();
+      }
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function initDesktopListeners(cleanups: Array<() => void>, isDisposed: () => boolean): Promise<void> {
+    const [{ getCurrentWindow }, { getCurrentWebview }] = await Promise.all([
+      import("@tauri-apps/api/window"),
+      import("@tauri-apps/api/webview"),
+    ]);
+    if (isDisposed()) return;
+    appWindow = getCurrentWindow();
+    const unlisteners = await Promise.all([
+      appWindow.onCloseRequested(handleNativeCloseRequest),
+      getCurrentWebview().onDragDropEvent((event) => {
+        const payload = event.payload;
+        dragActive = payload.type === "enter" || payload.type === "over";
+        if (payload.type === "drop" && payload.paths.length > 0) {
+          dragActive = false;
+          void openExternalDocuments(payload.paths);
+        }
+      }),
+      listen("open-documents", () => { void pullQueuedDocuments(); }),
+      listen("tabs-transferred", () => { void acceptTransferredTabs(); }),
+    ]);
+    cleanups.push(...unlisteners);
+  }
+
   onMount(() => {
     if (!desktop) return;
-
     let disposed = false;
     const cleanups: Array<() => void> = [];
 
     void (async () => {
-      // Defaults must be ready before startup files or transferred modes are applied.
-      await settingsLoadPromise;
-      const [{ getCurrentWindow }, { getCurrentWebview }] = await Promise.all([
-        import("@tauri-apps/api/window"),
-        import("@tauri-apps/api/webview"),
+      // Fetch settings, window APIs, listeners and queued startup work in parallel.
+      const [, , restoredSessions, queuedTransfers, queuedPaths] = await Promise.all([
+        settingsLoadPromise,
+        initDesktopListeners(cleanups, () => disposed),
+        takeRestoredSessions().catch((error) => {
+          console.warn("Die letzte Sitzung konnte nicht gelesen werden.", error);
+          return [] as WindowSession[];
+        }),
+        invoke<QueuedTab[]>("take_transferred_tabs").catch((error) => {
+          errorMessage = messageFrom(error);
+          return [] as QueuedTab[];
+        }),
+        invoke<string[]>("take_pending_document_paths").catch((error) => {
+          errorMessage = messageFrom(error);
+          return [] as string[];
+        }),
       ]);
       if (disposed) return;
 
-      appWindow = getCurrentWindow();
-      cleanups.push(
-        await appWindow.onCloseRequested(async (event) => {
-          if (windowCloseApproved) {
-            await finalizeSession(false);
-            return;
-          }
-          if (busy || installingUpdate) { event.preventDefault(); return; }
-          const dirtyNames = tabs
-            .filter((tab) => tabIsDirty(tab))
-            .map((tab) => tab.document.name);
-          if (dirtyNames.length === 0) {
-            await finalizeSession(false);
-            return;
-          }
-          event.preventDefault();
-          busy = true;
-          try {
-            if (await confirmDiscardDocuments(dirtyNames)) {
-              await finalizeSession(true);
-              await appWindow?.destroy();
-            }
-          } finally { busy = false; }
-        }),
-      );
-      cleanups.push(
-        await getCurrentWebview().onDragDropEvent((event) => {
-          const payload = event.payload;
-          dragActive = payload.type === "enter" || payload.type === "over";
-          if (payload.type === "drop" && payload.paths.length > 0) {
-            dragActive = false;
-            void openExternalDocuments(payload.paths);
-          }
-        }),
-      );
-      // Other windows and second process instances only signal; this window
-      // pulls what is queued for it, so nothing is lost if a signal arrives
-      // before these listeners exist.
-      cleanups.push(
-        await listen("open-documents", () => {
-          void pullQueuedDocuments();
-        }),
-      );
-      cleanups.push(
-        await listen("tabs-transferred", () => {
-          void acceptTransferredTabs();
-        }),
-      );
-
-      // Only the first window of a process receives the previous session.
-      await restorePreviousSession();
+      await applyRestoredSessions(restoredSessions);
       sessionReady = true;
       scheduleSessionSave();
-      await acceptTransferredTabs();
-      await pullQueuedDocuments();
+      if (queuedTransfers.length > 0) await processQueuedTransfers(queuedTransfers);
+      if (queuedPaths.length > 0) await openStartupDocuments(queuedPaths);
     })()
-      .catch((error) => {
-        errorMessage = messageFrom(error);
-      })
-      .finally(() => {
-        startupPulled = true;
-      });
+      .catch((error) => { errorMessage = messageFrom(error); })
+      .finally(() => { startupPulled = true; });
 
-    // Cursor and scroll positions are only kept in memory while working; they
-    // reach the session when the window loses focus and every half minute.
     const flushOnBlur = () => scheduleSessionSave(0);
     const periodic = window.setInterval(() => {
       if (window.document.hasFocus()) scheduleSessionSave(0);
@@ -654,7 +639,8 @@
 
   /** Cursor, selection, folds and scroll offsets of a tab right now. */
   function captureView(tab: DocumentTab): TabViewState | undefined {
-    const editor = captureEditorView(editorSessions.get(sessionKey(tab))) ?? tab.view;
+    const session = editorSessions.get(sessionKey(tab));
+    const editor = (session?.capture ? session.capture() : session?.restore) ?? tab.view;
     const preview = previewMemories.get(tab.id)?.top ?? tab.view?.previewScroll;
     if (!editor && !preview) return undefined;
     return { ...editor, ...(preview ? { previewScroll: preview } : {}) };
@@ -862,20 +848,40 @@
     });
   }
 
-  async function restorePreviousSession(): Promise<void> {
-    if (settings.startupBehavior !== "restore") return;
-    let sessions: WindowSession[];
-    try {
-      sessions = await takeRestoredSessions();
-    } catch (error) {
-      console.warn("Die letzte Sitzung konnte nicht gelesen werden.", error);
-      return;
+  function applyRestoredLayout(restored: DocumentTab[], own: WindowSession): void {
+    if (tabs.length === 1 && isReplaceable(tabs[0])) {
+      editorSessions.delete(sessionKey(tabs[0]));
+      tabs.splice(0, 1, ...restored);
+    } else {
+      tabs.push(...restored);
     }
+    normalizePinnedOrder(tabs);
+    const active = restored.find((tab) => tab.recoveryId === own.activeRecoveryId) ?? restored[0];
+    const restoredPanes = (own.panes ?? [])
+      .map((entry) => {
+        const tab = restored.find((candidate) => candidate.recoveryId === entry.recoveryId);
+        return tab ? { tab, weight: settings.restoreOptions.splitWidths ? entry.weight : 1 } : null;
+      })
+      .filter((entry): entry is { tab: DocumentTab; weight: number } => Boolean(entry));
+    if (restoredPanes.length >= 2) {
+      const nextPanes = normalizePaneWeights(restoredPanes.map(({ tab, weight }) => ({ id: nextPaneId(), tabId: tab.id, weight })));
+      panes = nextPanes;
+      activePaneId = nextPanes.find((pane) => pane.tabId === active.id)?.id ?? nextPanes[0].id;
+    } else {
+      const singleId = panes[0]?.id ?? nextPaneId();
+      panes = [{ id: singleId, tabId: active.id, weight: 1 }];
+      activePaneId = singleId;
+    }
+    const visibleIds = new Set(panes.map((pane) => pane.tabId));
+    for (const tab of restored) if (tab.restore?.hasRecovery && !visibleIds.has(tab.id)) void loadRestoredTab(tab);
+  }
+
+  async function applyRestoredSessions(sessions: WindowSession[]): Promise<void> {
+    if (settings.startupBehavior !== "restore") return;
     const [own, ...others] = sessions.filter((session) => session.tabs.length > 0);
     if (!own) return;
     const restored: DocumentTab[] = [];
     for (const entry of own.tabs.slice(0, MAX_TABS)) {
-      // One broken entry never costs the rest of the session.
       try {
         if (!entry.untitled && findTabByPath([...tabs, ...restored], entry.path)) continue;
         const tab = tabFromSession(withRestoreOptions(entry));
@@ -884,36 +890,7 @@
         console.warn("Ein Tab der letzten Sitzung wurde übersprungen.", error);
       }
     }
-    if (restored.length > 0) {
-      if (tabs.length === 1 && isReplaceable(tabs[0])) {
-        editorSessions.delete(sessionKey(tabs[0]));
-        tabs.splice(0, 1, ...restored);
-      } else {
-        tabs.push(...restored);
-      }
-      normalizePinnedOrder(tabs);
-      const active = restored.find((tab) => tab.recoveryId === own.activeRecoveryId) ?? restored[0];
-      const restoredPanes = (own.panes ?? [])
-        .map((entry) => {
-          const tab = restored.find((candidate) => candidate.recoveryId === entry.recoveryId);
-          return tab ? { tab, weight: settings.restoreOptions.splitWidths ? entry.weight : 1 } : null;
-        })
-        .filter((entry): entry is { tab: DocumentTab; weight: number } => Boolean(entry));
-      if (restoredPanes.length >= 2) {
-        const nextPanes = normalizePaneWeights(
-          restoredPanes.map(({ tab, weight }) => ({ id: nextPaneId(), tabId: tab.id, weight })),
-        );
-        panes = nextPanes;
-        activePaneId = nextPanes.find((pane) => pane.tabId === active.id)?.id ?? nextPanes[0].id;
-      } else {
-        const singleId = panes[0]?.id ?? nextPaneId();
-        panes = [{ id: singleId, tabId: active.id, weight: 1 }];
-        activePaneId = singleId;
-      }
-      // Unsaved text is brought back right away; other tabs load when first shown.
-      const visibleIds = new Set(panes.map((pane) => pane.tabId));
-      for (const tab of restored) if (tab.restore?.hasRecovery && !visibleIds.has(tab.id)) void loadRestoredTab(tab);
-    }
+    if (restored.length > 0) applyRestoredLayout(restored, own);
     for (const session of others) await restoreWindowElsewhere(session);
   }
 
@@ -955,6 +932,37 @@
     }
   }
 
+  function applyDiskRestoreResult(
+    target: DocumentTab,
+    restore: NonNullable<DocumentTab["restore"]>,
+    disk: OpenDocument | null,
+    recovered: string | null,
+    failure: unknown,
+  ): void {
+    if (disk) {
+      const changed = Boolean(restore.version && disk.version && restore.version !== disk.version);
+      if (recovered !== null && !disk.binary && recovered !== disk.content) {
+        const document: OpenDocument = { ...disk, content: recovered };
+        let notice: TabNotice | undefined;
+        if (changed) {
+          document.version = restore.version;
+          notice = { kind: "external-change", diskContent: disk.content, diskVersion: disk.version };
+        }
+        finishRestore(target, document, notice, !changed);
+        return;
+      }
+      if (recovered !== null) void discardRecovery(target);
+      finishRestore(target, disk, undefined, !changed);
+      return;
+    }
+    if (recovered !== null) {
+      const document: OpenDocument = { ...target.document, content: recovered, savedContent: "", version: restore.version };
+      finishRestore(target, document, { kind: "missing" }, false);
+      return;
+    }
+    target.restore = { ...restore, state: "error", error: messageFrom(failure), unavailable: failure instanceof RestoreTimeout };
+  }
+
   /** Loads the file (and any unsaved text) of a restored tab; errors stay on the tab. */
   async function loadRestoredTab(tab: DocumentTab): Promise<void> {
     const restore = tab.restore;
@@ -969,68 +977,27 @@
 
     let recovered: string | null = null;
     if (restore.hasRecovery) {
-      try {
-        recovered = await readRecovery(tab.recoveryId);
-      } catch (error) {
+      try { recovered = await readRecovery(tab.recoveryId); }
+      catch (error) {
         const target = current();
         if (target) target.restore = { ...restore, state: "error", error: messageFrom(error) };
         return;
       }
     }
-
     if (tab.document.untitled) {
       const target = current();
       if (!target) return;
-      const document = createUntitledDocument(target.document.name);
-      document.encoding = target.document.encoding;
-      document.lineEnding = target.document.lineEnding;
-      document.hasBom = target.document.hasBom;
-      document.content = recovered ?? "";
+      const document = { ...createUntitledDocument(target.document.name), encoding: target.document.encoding, lineEnding: target.document.lineEnding, hasBom: target.document.hasBom, content: recovered ?? "" };
       finishRestore(target, document, undefined, true);
       return;
     }
 
     let disk: OpenDocument | null = null;
     let failure: unknown = null;
-    try {
-      disk = await withTimeout(openDocumentPath(tab.document.path), RESTORE_TIMEOUT);
-    } catch (error) {
-      failure = error;
-    }
+    try { disk = await withTimeout(openDocumentPath(tab.document.path), RESTORE_TIMEOUT); }
+    catch (error) { failure = error; }
     const target = current();
-    if (!target) return;
-
-    if (disk) {
-      const changed = Boolean(restore.version && disk.version && restore.version !== disk.version);
-      if (recovered !== null && !disk.binary && recovered !== disk.content) {
-        const document: OpenDocument = { ...disk, content: recovered };
-        let notice: TabNotice | undefined;
-        if (changed) {
-          // Keep the old version: a plain save now reports the conflict instead of
-          // overwriting what changed on disk since the last session.
-          document.version = restore.version;
-          notice = { kind: "external-change", diskContent: disk.content, diskVersion: disk.version };
-        }
-        finishRestore(target, document, notice, !changed);
-      } else {
-        if (recovered !== null) void discardRecovery(target);
-        finishRestore(target, disk, undefined, !changed);
-      }
-      return;
-    }
-
-    if (recovered !== null) {
-      // The file is gone or unreachable, but its unsaved text is not lost.
-      const document: OpenDocument = { ...target.document, content: recovered, savedContent: "", version: restore.version };
-      finishRestore(target, document, { kind: "missing" }, false);
-      return;
-    }
-    target.restore = {
-      ...restore,
-      state: "error",
-      error: messageFrom(failure),
-      unavailable: failure instanceof RestoreTimeout,
-    };
+    if (target) applyDiskRestoreResult(target, restore, disk, recovered, failure);
   }
 
   function finishRestore(tab: DocumentTab, document: OpenDocument, notice: TabNotice | undefined, keepFolds: boolean): void {
@@ -1166,75 +1133,87 @@
     return logicalInsertionIndex(tabs.map((tab) => tab.id), shells.map((shell) => shell.dataset.shellId ?? ""), null, visibleIndex);
   }
 
-  async function acceptTransferredTabs(): Promise<void> {
-    let queued: QueuedTab[];
+  /** Reads startup CLI files in parallel so multi-file launches reveal immediately. */
+  async function openStartupDocuments(paths: readonly string[]): Promise<void> {
+    const unique = [...new Set(paths)].slice(0, 64);
+    if (unique.length === 0) return;
+    // Warm the preview or editor chunk for the first document while Rust reads from disk.
+    const firstMode = preferredViewMode(settings, unique[0]);
+    if (firstMode === "view" || firstMode === "split") preloadPreviewForFileName(unique[0]);
+    if (firstMode !== "view") void loadEditorPane().catch(() => undefined);
+    busy = true;
+    errorMessage = "";
     try {
-      queued = await invoke<QueuedTab[]>("take_transferred_tabs");
-    } catch (error) {
-      errorMessage = messageFrom(error);
+      const results = await Promise.allSettled(unique.map((path) => openDocumentPath(path)));
+      let firstReplaced = false;
+      for (const result of results) {
+        if (result.status === "fulfilled") {
+          showDocument(result.value, !firstReplaced);
+          firstReplaced = true;
+        } else if (!errorMessage) {
+          errorMessage = messageFrom(result.reason);
+        }
+      }
+    } finally {
+      busy = false;
+    }
+  }
+
+  function buildTransferredTab(transfer: TabTransfer, path: string): DocumentTab | null {
+    const incoming = transfer.document;
+    const state = transfer.state;
+    if (incoming) {
+      const recoveryId = state && !tabs.some((candidate) => candidate.recoveryId === state.recoveryId) ? state.recoveryId : newRecoveryId();
+      const tab = createTab(incoming, transfer.mode, { recoveryId, pinned: state?.pinned, splitRatio: state?.splitRatio, previewSync: state?.previewSync });
+      seedView(tab, state ? { selection: state.selection, editorScroll: state.editorScroll, previewScroll: state.previewScroll, folds: state.folds } : undefined);
+      return tab;
+    }
+    return state?.name
+      ? tabFromSession({ ...state, path, name: state.name, untitled: state.untitled ?? !path, mode: transfer.mode })
+      : null;
+  }
+
+  async function processSingleTransfer(entry: QueuedTab): Promise<void> {
+    const transfer = parseTabTransfer(entry.tab);
+    if (!transfer) {
+      errorMessage = "Ein aus einem anderen Fenster übergebener Tab war beschädigt und wurde verworfen.";
       return;
     }
-    for (const entry of queued) {
-      const transfer = parseTabTransfer(entry.tab);
-      if (!transfer) {
-        errorMessage = "Ein aus einem anderen Fenster übergebener Tab war beschädigt und wurde verworfen.";
-        continue;
-      }
-      const incoming = transfer.document;
-      const state = transfer.state;
-      const path = incoming ? incoming.path : state?.untitled ? "" : state?.path ?? "";
-      const existing = path ? findTabByPath(tabs, path) : undefined;
-      const incomingDirty = incoming ? documentIsDirty(incoming) : Boolean(state?.hasRecovery);
-      const onlyPristine = tabs.length === 1 && isReplaceable(tabs[0]);
-      if (existing && !incomingDirty) {
-        // Same file already open here and nothing unsaved travels with it.
-        focusOrShowTab(existing.id);
-        continue;
-      }
-      if (!onlyPristine && (existing || (incoming ? !canHostAnotherTab(incoming) : tabs.length >= MAX_TABS))) {
-        // Never drop a document: bounce it into a fresh window instead.
-        try {
-          await invoke("move_tab_to_window", { tab: entry.tab, target: null, insideSource: true, allowNewWindow: true, atCursor: false });
-        } catch (error) {
-          errorMessage = messageFrom(error);
-        }
-        continue;
-      }
-      let tab: DocumentTab | null;
-      if (incoming) {
-        const recoveryId = state && !tabs.some((candidate) => candidate.recoveryId === state.recoveryId) ? state.recoveryId : newRecoveryId();
-        tab = createTab(incoming, transfer.mode, {
-          recoveryId,
-          pinned: state?.pinned,
-          splitRatio: state?.splitRatio,
-          previewSync: state?.previewSync,
-        });
-        seedView(tab, state ? { selection: state.selection, editorScroll: state.editorScroll, previewScroll: state.previewScroll, folds: state.folds } : undefined);
-      } else {
-        tab = state?.name
-          ? tabFromSession({ ...state, path, name: state.name, untitled: state.untitled ?? !path, mode: transfer.mode })
-          : null;
-        if (!tab) continue;
-      }
-      // A tab of a restored window only takes focus when it was the active one
-      // or when this window has nothing else to show yet.
-      const takeFocus = Boolean(incoming || transfer.active || onlyPristine || isReplaceable(activeTab));
-      if (onlyPristine) {
-        editorSessions.delete(sessionKey(tabs[0]));
-        tabs.splice(0, 1, tab);
-        const singleId = panes[0]?.id ?? nextPaneId();
-        panes = [{ id: singleId, tabId: tab.id, weight: 1 }];
-        activePaneId = singleId;
-      } else {
-        tabs.splice(dropIndexFor(entry.dropX, entry.dropY), 0, tab);
-      }
-      normalizePinnedOrder(tabs);
-      if (takeFocus) focusOrShowTab(tab.id);
-      if (tab.restore?.hasRecovery && !panes.some((pane) => pane.tabId === tab.id)) void loadRestoredTab(tab);
-      cursorLine = 1;
-      cursorColumn = 1;
-      selectedCharacters = 0;
-      errorMessage = "";
+    const incoming = transfer.document;
+    const state = transfer.state;
+    const path = incoming ? incoming.path : state?.untitled ? "" : state?.path ?? "";
+    const existing = path ? findTabByPath(tabs, path) : undefined;
+    const incomingDirty = incoming ? documentIsDirty(incoming) : Boolean(state?.hasRecovery);
+    const onlyPristine = tabs.length === 1 && isReplaceable(tabs[0]);
+    if (existing && !incomingDirty) { focusOrShowTab(existing.id); return; }
+    if (!onlyPristine && (existing || (incoming ? !canHostAnotherTab(incoming) : tabs.length >= MAX_TABS))) {
+      try { await invoke("move_tab_to_window", { tab: entry.tab, target: null, insideSource: true, allowNewWindow: true, atCursor: false }); }
+      catch (error) { errorMessage = messageFrom(error); }
+      return;
+    }
+    const tab = buildTransferredTab(transfer, path);
+    if (!tab) return;
+    const takeFocus = Boolean(incoming || transfer.active || onlyPristine || isReplaceable(activeTab));
+    if (onlyPristine) replacePristineWorkspaceTab(tab);
+    else tabs.splice(dropIndexFor(entry.dropX, entry.dropY), 0, tab);
+    normalizePinnedOrder(tabs);
+    if (takeFocus) focusOrShowTab(tab.id);
+    if (tab.restore?.hasRecovery && !panes.some((pane) => pane.tabId === tab.id)) void loadRestoredTab(tab);
+    cursorLine = 1;
+    cursorColumn = 1;
+    selectedCharacters = 0;
+    errorMessage = "";
+  }
+
+  async function processQueuedTransfers(queued: QueuedTab[]): Promise<void> {
+    for (const entry of queued) await processSingleTransfer(entry);
+  }
+
+  async function acceptTransferredTabs(): Promise<void> {
+    try {
+      await processQueuedTransfers(await invoke<QueuedTab[]>("take_transferred_tabs"));
+    } catch (error) {
+      errorMessage = messageFrom(error);
     }
   }
 
@@ -1430,6 +1409,25 @@
     }
   }
 
+  async function resolveDirtyBulkClose(dirtyTabs: DocumentTab[]): Promise<Set<string> | null> {
+    const skipped = new Set<string>();
+    const choice = await askBulkClose(dirtyTabs.map((tab) => tab.document.name));
+    if (choice === "cancel") return null;
+    if (choice === "save") {
+      for (const tab of dirtyTabs) if (!(await saveTabForClose(tab.id))) return null;
+    } else if (choice === "review") {
+      for (let index = 0; index < dirtyTabs.length; index += 1) {
+        const tab = dirtyTabs[index];
+        focusOrShowTab(tab.id);
+        const decision = await askReview(tab.document.name, index + 1, dirtyTabs.length);
+        if (decision === "cancel") return null;
+        if (decision === "skip") skipped.add(tab.id);
+        if (decision === "save" && !(await saveTabForClose(tab.id))) return null;
+      }
+    }
+    return skipped;
+  }
+
   /**
    * Bulk close with one decision for all unsaved tabs. Nothing unsaved is ever
    * dropped silently: saving, reviewing one by one or an explicit "discard all"
@@ -1437,36 +1435,23 @@
    */
   async function closeTabs(ids: readonly string[], keepId?: string): Promise<void> {
     if (busy || ids.length === 0) return;
-    const targets = tabs.filter((tab) => ids.includes(tab.id));
-    const dirtyTabs = targets.filter((tab) => tabIsDirty(tab));
-    const skipped = new Set<string>();
-    busy = true;
-    try {
-      if (dirtyTabs.length > 0) {
-        const choice = await askBulkClose(dirtyTabs.map((tab) => tab.document.name));
-        if (choice === "cancel") return;
-        if (choice === "save") {
-          for (const tab of dirtyTabs) if (!(await saveTabForClose(tab.id))) return;
-        } else if (choice === "review") {
-          for (let index = 0; index < dirtyTabs.length; index += 1) {
-            const tab = dirtyTabs[index];
-            focusOrShowTab(tab.id);
-            const decision = await askReview(tab.document.name, index + 1, dirtyTabs.length);
-            if (decision === "cancel") return;
-            if (decision === "skip") skipped.add(tab.id);
-            if (decision === "save" && !(await saveTabForClose(tab.id))) return;
-          }
-        }
+    const dirtyTabs = tabs.filter((tab) => ids.includes(tab.id) && tabIsDirty(tab));
+    let skipped = new Set<string>();
+    if (dirtyTabs.length > 0) {
+      busy = true;
+      try {
+        const resolved = await resolveDirtyBulkClose(dirtyTabs);
+        if (!resolved) return;
+        skipped = resolved;
+      } finally {
+        busy = false;
       }
-    } finally {
-      busy = false;
     }
 
     const closing = tabs.filter((tab) => ids.includes(tab.id) && !skipped.has(tab.id));
     if (closing.length === 0) return;
     const entries = closing.map(closedEntryFor);
     if (closing.length === tabs.length) {
-      // "Alle schließen" keeps the window: a fresh document replaces the last tab.
       const replacement = createTab(createUntitledDocument(), preferredViewMode(settings, "Unbenannt.txt"));
       tabs.push(replacement);
       const singleId = panes[0]?.id ?? nextPaneId();
@@ -1547,11 +1532,7 @@
       }
       if (!tab) continue;
       if (tabs.length === 1 && isReplaceable(tabs[0])) {
-        editorSessions.delete(sessionKey(tabs[0]));
-        tabs.splice(0, 1, tab);
-        const singleId = panes[0]?.id ?? nextPaneId();
-        panes = [{ id: singleId, tabId: tab.id, weight: 1 }];
-        activePaneId = singleId;
+        replacePristineWorkspaceTab(tab);
       } else {
         tabs.push(tab);
         normalizePinnedOrder(tabs);
@@ -1650,78 +1631,21 @@
   const fileManagerName = isMac ? "Im Finder anzeigen" : /Windows/.test(typeof navigator !== "undefined" ? navigator.userAgent : "") ? "Im Explorer anzeigen" : "Im Dateimanager anzeigen";
 
   function tabMenu(tabId: string): MenuEntry[] {
-    const tab = tabs.find((candidate) => candidate.id === tabId);
-    if (!tab) return [];
-    const index = tabs.indexOf(tab);
-    const hasFile = Boolean(tab.document.path) && !tab.document.untitled;
-    const targets = (kind: BulkClose) => bulkCloseTargets(tabs, tabId, kind);
-    const group = tabs.filter((candidate) => Boolean(candidate.pinned) === Boolean(tab.pinned));
-    const groupIndex = group.indexOf(tab);
-    const extension = extensionOfName(tab.document.name);
-    const primary = isMac ? "Cmd" : "Strg";
-    const move = (kind: TabMove) => () => applyTabOrder(() => moveTab(tabs, tabId, kind));
-    const sort = (kind: TabSort) => () => applyTabOrder(() => sortTabs(tabs, kind));
-    const close = (kind: BulkClose) => () => void closeTabs(targets(kind), kind === "others" || kind === "folder" ? tabId : undefined);
-    const shownPane = panes.find((pane) => pane.tabId === tabId);
-    const splitMenuEntry: MenuEntry = shownPane && multiPane
-      ? { label: "Aus Splitscreen entfernen", action: () => closeSplitPane(shownPane.id) }
-      : {
-          label: "Nebeneinander öffnen",
-          disabled: panes.length >= MAX_SPLIT_PANES,
-          action: () => (shownPane ? addAnotherSplitPane() : openTabInSplit(tabId)),
-        };
-    return [
-      { label: "Schließen", shortcut: `${primary}+W`, action: () => void closeTab(tabId) },
-      { label: "Andere schließen", disabled: targets("others").length === 0, action: close("others") },
-      { label: "Rechts schließen", disabled: targets("right").length === 0, action: close("right") },
-      { label: "Links schließen", disabled: targets("left").length === 0, action: close("left") },
-      { label: "Alle schließen", action: close("all") },
-      { label: "Gespeicherte schließen", disabled: targets("saved").length === 0, title: "Schließt nur Tabs ohne ungespeicherte Änderungen", action: close("saved") },
-      {
-        label: "Weitere schließen",
-        children: [
-          { label: extension ? `Alle .${extension}-Tabs schließen` : "Alle Tabs ohne Endung schließen", disabled: targets("extension").length === 0, action: close("extension") },
-          { label: "Andere Tabs aus diesem Ordner schließen", disabled: targets("folder").length === 0, title: "Nur genau dieser Ordner, ohne Unterordner", action: close("folder") },
-        ],
-      },
-      { separator: true },
-      splitMenuEntry,
-      { label: tab.pinned ? "Loslösen" : "Anheften", action: () => applyTabOrder(() => setTabPinned(tabs, tabId, !tab.pinned)) },
-      { label: "Duplizieren", disabled: true, title: "Zwei Ansichten derselben Datei würden konkurrierende Fassungen erzeugen; P-Viewer bietet das daher noch nicht an." },
-      { label: "In neues Fenster verschieben", disabled: !desktop || tabs.length < 2, action: () => void transferTab(tabId, true, false) },
-      { label: "Geschlossenen Tab wieder öffnen", shortcut: `${primary}+Umschalt+T`, disabled: closedTabCount === 0, action: () => void reopenClosedTab() },
-      { separator: true },
-      {
-        label: "Verschieben",
-        children: [
-          { label: "Nach links", disabled: groupIndex <= 0, action: move("left") },
-          { label: "Nach rechts", disabled: groupIndex >= group.length - 1, action: move("right") },
-          { label: "An den Anfang", disabled: groupIndex <= 0, action: move("start") },
-          { label: "Ans Ende", disabled: groupIndex >= group.length - 1, action: move("end") },
-        ],
-      },
-      {
-        label: "Tabs sortieren",
-        disabled: tabs.length < 2,
-        children: [
-          { label: "Nach Name", action: sort("name") },
-          { label: "Nach Dateityp", action: sort("type") },
-          { label: "Nach Ordner", action: sort("folder") },
-        ],
-      },
-      {
-        label: "Kopieren",
-        children: [
-          { label: "Dateiname", action: () => void copyText(tab.document.name) },
-          { label: "Vollständiger Pfad", disabled: !hasFile, action: () => void copyText(tab.document.path) },
-          { label: "Relativer Pfad", disabled: true, title: "P-Viewer kennt keinen Projektordner, zu dem ein relativer Pfad eindeutig wäre." },
-        ],
-      },
-      { separator: true },
-      { label: fileManagerName, disabled: !hasFile || !desktop, action: () => void revealInFileManager(tab.document.path) },
-      { label: "Terminal hier öffnen", disabled: !hasFile || !desktop, action: () => void openTerminalAt(tab.document.path) },
-      { label: "Neu laden", disabled: !hasFile || !desktop || index < 0, action: () => void reloadTab(tabId) },
-    ];
+    return buildTabMenu(tabId, {
+      tabs, panes, multiPane, desktop, isMac, closedTabCount, fileManagerName,
+      closeTab: (id) => void closeTab(id),
+      closeTabs: (ids, keepId) => void closeTabs(ids, keepId),
+      closeSplitPane, addAnotherSplitPane, openTabInSplit,
+      togglePinned: (id, pinned) => applyTabOrder(() => setTabPinned(tabs, id, pinned)),
+      transferTab: (id) => void transferTab(id, true, false),
+      reopenClosedTab: () => void reopenClosedTab(),
+      moveTab: (id, kind) => applyTabOrder(() => moveTab(tabs, id, kind)),
+      sortTabs: (kind) => applyTabOrder(() => sortTabs(tabs, kind)),
+      copyText: (text) => void copyText(text),
+      revealInFileManager: (path) => void revealInFileManager(path),
+      openTerminalAt: (path) => void openTerminalAt(path),
+      reloadTab: (id) => void reloadTab(id),
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -1830,22 +1754,20 @@
     settings = next;
   }
 
+  const PREVIEW_FONT_KINDS = new Set(["markdown", "latex", "notebook", "text"]);
+
+  function steppedFontSize(current: number, fallback: number, min: number, max: number, direction: -1 | 0 | 1): number {
+    return direction === 0 ? fallback : Math.min(max, Math.max(min, current + direction));
+  }
+
   function adjustFontZoom(direction: -1 | 0 | 1): void {
     if (binaryDocument) return;
-    const kind = document.fileType.kind;
-    const usesPreviewFont =
-      kind === "markdown" || kind === "latex" || kind === "notebook" || kind === "text";
-    const adjustEditor = mode === "edit" || mode === "split" || (mode === "view" && !usesPreviewFont);
-    const adjustPreview = mode === "split" || (mode === "view" && usesPreviewFont);
-    const nextEditor = adjustEditor
-      ? direction === 0
-        ? DEFAULT_SETTINGS.editorFontSize
-        : Math.min(28, Math.max(10, settings.editorFontSize + direction))
+    const usesPreviewFont = PREVIEW_FONT_KINDS.has(document.fileType.kind);
+    const nextEditor = mode !== "view" || !usesPreviewFont
+      ? steppedFontSize(settings.editorFontSize, DEFAULT_SETTINGS.editorFontSize, 10, 28, direction)
       : settings.editorFontSize;
-    const nextPreview = adjustPreview
-      ? direction === 0
-        ? DEFAULT_SETTINGS.previewFontSize
-        : Math.min(32, Math.max(12, settings.previewFontSize + direction))
+    const nextPreview = mode === "split" || (mode === "view" && usesPreviewFont)
+      ? steppedFontSize(settings.previewFontSize, DEFAULT_SETTINGS.previewFontSize, 12, 32, direction)
       : settings.previewFontSize;
     if (nextEditor !== settings.editorFontSize || nextPreview !== settings.previewFontSize) {
       settings = { ...settings, editorFontSize: nextEditor, previewFontSize: nextPreview };
@@ -1868,42 +1790,39 @@
       : "minmax(0, 1fr)",
   );
 
+  function replacePristineWorkspaceTab(tab: DocumentTab): void {
+    editorSessions.delete(sessionKey(tabs[0]));
+    tabs.splice(0, 1, tab);
+    const singleId = panes[0]?.id ?? nextPaneId();
+    panes = [{ id: singleId, tabId: tab.id, weight: 1 }];
+    activePaneId = singleId;
+  }
+
   function startPaneResize(event: PointerEvent, dividerIndex: number): void {
-    if (event.button !== 0 || !workspaceDeck || dividerIndex < 0 || dividerIndex >= panes.length - 1) return;
-    event.preventDefault();
-    const divider = event.currentTarget as HTMLElement;
-    divider.setPointerCapture(event.pointerId);
-    resizingPaneDivider = true;
-    const bounds = workspaceDeck.getBoundingClientRect();
+    if (dividerIndex < 0 || dividerIndex >= panes.length - 1) return;
     const startX = event.clientX;
     const startPanes = panes.map((pane) => ({ ...pane }));
-    const move = (moveEvent: PointerEvent) => {
-      if (bounds.width <= 0) return;
-      const deltaRatio = (moveEvent.clientX - startX) / bounds.width;
-      panes = resizePanePair(startPanes, dividerIndex, deltaRatio);
-    };
-    const end = () => {
-      resizingPaneDivider = false;
-      divider.removeEventListener("pointermove", move);
-      divider.removeEventListener("pointerup", end);
-      divider.removeEventListener("pointercancel", end);
-    };
-    divider.addEventListener("pointermove", move);
-    divider.addEventListener("pointerup", end);
-    divider.addEventListener("pointercancel", end);
+    beginHorizontalResize(
+      event,
+      workspaceDeck,
+      (moveEvent, bounds) => {
+        if (bounds.width <= 0) return;
+        panes = resizePanePair(startPanes, dividerIndex, (moveEvent.clientX - startX) / bounds.width);
+      },
+      (active) => (resizingPaneDivider = active),
+    );
   }
 
   function handlePaneDividerKey(event: KeyboardEvent, dividerIndex: number): void {
     if (dividerIndex < 0 || dividerIndex >= panes.length - 1) return;
-    const step = event.shiftKey ? 0.1 : 0.02;
+    const action = parseDividerKey(event);
+    if (!action) return;
     const pairSum = panes[dividerIndex].weight + panes[dividerIndex + 1].weight;
     const minShare = Math.min(MIN_PANE_WEIGHT, pairSum / 2);
-    if (event.key === "ArrowLeft") panes = resizePanePair(panes, dividerIndex, -step);
-    else if (event.key === "ArrowRight") panes = resizePanePair(panes, dividerIndex, step);
-    else if (event.key === "Home") panes = setPanePairLeftWeight(panes, dividerIndex, minShare);
-    else if (event.key === "End") panes = setPanePairLeftWeight(panes, dividerIndex, pairSum - minShare);
-    else if (event.key === "Enter") panes = setPanePairLeftWeight(panes, dividerIndex, pairSum / 2);
-    else return;
+    if (action.kind === "delta") panes = resizePanePair(panes, dividerIndex, action.delta);
+    else if (action.kind === "min") panes = setPanePairLeftWeight(panes, dividerIndex, minShare);
+    else if (action.kind === "max") panes = setPanePairLeftWeight(panes, dividerIndex, pairSum - minShare);
+    else panes = setPanePairLeftWeight(panes, dividerIndex, pairSum / 2);
     event.preventDefault();
   }
 
@@ -1917,105 +1836,43 @@
   // Keyboard shortcuts
   // ---------------------------------------------------------------------------
 
+  function runShortcutAction(action: ShortcutAction): void {
+    switch (action.kind) {
+      case "select-tab-digit": {
+        const target = action.digit === 9 ? tabs[tabs.length - 1] : tabs[action.digit - 1];
+        if (target) activateTab(target.id);
+        return;
+      }
+      case "cycle-tab": cycleTab(action.direction); return;
+      case "close-tab": void closeTab(activeTabId); return;
+      case "reopen-tab": void reopenClosedTab(); return;
+      case "new-window": void openNewWindow(); return;
+      case "new-document": newDocument(); return;
+      case "open-document": void openDocument(); return;
+      case "save": if (!binaryDocument) void saveCurrent(action.forceDialog); return;
+      case "mode": setMode(action.mode); return;
+      case "toggle-splitscreen":
+        if (multiPane && panes.length >= MAX_SPLIT_PANES) exitSplitscreen();
+        else addAnotherSplitPane();
+        return;
+      case "open-settings": updateOpen = false; settingsOpen = true; return;
+      case "open-update": settingsOpen = false; updateOpen = true; return;
+      case "search": void startSearch(action.mode); return;
+      case "zoom": adjustFontZoom(action.direction); return;
+    }
+  }
+
   function handleShortcut(event: KeyboardEvent): void {
     if (event.defaultPrevented || settingsOpen || updateOpen || busy || installingUpdate || window.document.querySelector("dialog[open]")) return;
-
-    // Direct tab selection: Alt+1…9 (Cmd+1…9 on macOS, where Option types characters).
-    // Numpad digits are left alone so Alt codes keep working.
-    const digit = /^Digit([1-9])$/.exec(event.code)?.[1];
-    const tabChord = isMac ? event.metaKey && !event.ctrlKey && !event.altKey : event.altKey && !event.ctrlKey && !event.metaKey;
-    if (digit && tabChord && !event.shiftKey) {
-      event.preventDefault();
-      const target = digit === "9" ? tabs[tabs.length - 1] : tabs[Number(digit) - 1];
-      if (target) activateTab(target.id);
-      return;
-    }
-
-    const primary = event.ctrlKey || event.metaKey;
-    if (!primary) return;
-
-    const key = event.key.toLowerCase();
-    if (key === "tab") {
-      event.preventDefault();
-      cycleTab(event.shiftKey ? -1 : 1);
-    } else if (key === "w" && !event.shiftKey) {
-      event.preventDefault();
-      void closeTab(activeTabId);
-    } else if (key === "t" && event.shiftKey) {
-      event.preventDefault();
-      void reopenClosedTab();
-    } else if (key === "n" && event.shiftKey) {
-      event.preventDefault();
-      void openNewWindow();
-    } else if (key === "n") {
-      event.preventDefault();
-      newDocument();
-    } else if (key === "o") {
-      event.preventDefault();
-      void openDocument();
-    } else if (key === "s") {
-      event.preventDefault();
-      if (!binaryDocument) void saveCurrent(event.shiftKey);
-    } else if (key === "e" && event.shiftKey) {
-      event.preventDefault();
-      setMode("edit");
-    } else if (key === "r" && event.shiftKey) {
-      event.preventDefault();
-      setMode("view");
-    } else if (key === "p" && event.shiftKey) {
-      event.preventDefault();
-      setMode("split");
-    } else if (event.code === "Backslash" && !event.altKey && !event.shiftKey) {
-      event.preventDefault();
-      if (multiPane && panes.length >= MAX_SPLIT_PANES) exitSplitscreen();
-      else addAnotherSplitPane();
-    } else if (key === ",") {
-      event.preventDefault();
-      updateOpen = false;
-      settingsOpen = true;
-    } else if (key === "u" && event.shiftKey) {
-      event.preventDefault();
-      settingsOpen = false;
-      updateOpen = true;
-    } else if (key === "f" && !event.shiftKey && !event.altKey && searchAvailable) {
-      event.preventDefault();
-      void startSearch("find");
-    } else if (isMac && key === "f" && event.altKey && !event.shiftKey && searchAvailable) {
-      event.preventDefault();
-      void startSearch("replace");
-    } else if (key === "h" && event.shiftKey && !event.altKey && searchAvailable) {
-      event.preventDefault();
-      void startSearch("batch");
-    } else if (!isMac && key === "h" && !event.shiftKey && !event.altKey && searchAvailable) {
-      event.preventDefault();
-      void startSearch("replace");
-    } else if (!event.altKey && (event.key === "+" || event.key === "=" || event.code === "NumpadAdd")) {
-      event.preventDefault();
-      adjustFontZoom(1);
-    } else if (!event.altKey && (event.key === "-" || event.code === "NumpadSubtract")) {
-      event.preventDefault();
-      adjustFontZoom(-1);
-    } else if (!event.altKey && !event.shiftKey && (event.key === "0" || event.code === "Numpad0")) {
-      event.preventDefault();
-      adjustFontZoom(0);
-    }
+    const action = resolveWorkspaceShortcut(event, { isMac, searchAvailable });
+    if (!action) return;
+    event.preventDefault();
+    runShortcutAction(action);
   }
 
   function handleBeforeUnload(event: BeforeUnloadEvent): void {
     if (dirtyCount === 0) return;
     event.preventDefault();
-  }
-
-  function formatBytes(bytes: number): string {
-    if (bytes < 1024) return `${bytes} B`;
-    if (bytes < 1024 * 1024) return `${(bytes / 1024).toLocaleString("de-DE", { maximumFractionDigits: 1 })} KiB`;
-    return `${(bytes / 1024 / 1024).toLocaleString("de-DE", { maximumFractionDigits: 2 })} MiB`;
-  }
-
-  function lineEndingLabel(value: string): string {
-    if (value === "crlf") return "CRLF";
-    if (value === "cr") return "CR";
-    return "LF";
   }
 </script>
 
@@ -2042,122 +1899,41 @@
     <span class="version">v{APP_VERSION}</span>
   </header>
 
-  <nav class="toolbar" aria-label="Dokumentaktionen">
-    <div class="tool-group">
-      <button class="icon-button" title="Neu (Strg/Cmd+N)" onclick={newDocument} disabled={busy}>
-        <FilePlus2 size={17} aria-hidden="true" />
-        <span class="sr-only">Neues Dokument</span>
-      </button>
-      <button class="icon-button" title="Neues Fenster (Strg/Cmd+Umschalt+N)" onclick={() => void openNewWindow()} disabled={busy}>
-        <AppWindow size={17} aria-hidden="true" />
-        <span class="sr-only">Neues Fenster</span>
-      </button>
-      <button class="icon-button" title="Öffnen (Strg/Cmd+O)" onclick={() => void openDocument()} disabled={busy}>
-        <FolderOpen size={17} aria-hidden="true" />
-        <span class="sr-only">Dokument öffnen</span>
-      </button>
-      <button class="icon-button" title="Speichern (Strg/Cmd+S)" onclick={() => void saveCurrent()} disabled={busy || binaryDocument || restoring || (!dirty && !document.untitled)}>
-        <Save size={17} aria-hidden="true" />
-        <span class="sr-only">Dokument speichern</span>
-      </button>
-      <button class="icon-button" title={binaryDocument ? "Bilder und PDF werden nur angezeigt" : "Speichern unter (Strg/Cmd+Umschalt+S)"} onclick={() => void saveCurrent(true)} disabled={busy || binaryDocument || restoring}>
-        <FileOutput size={17} aria-hidden="true" />
-        <span class="sr-only">Dokument speichern unter</span>
-      </button>
-    </div>
-
-    <div class="mode-switch" aria-label="Ansichtsmodus">
-      <button class:active={mode === "edit" && !binaryDocument} aria-pressed={mode === "edit" && !binaryDocument} onclick={() => setMode("edit")} title="Bearbeiten (Strg/Cmd+Umschalt+E)" disabled={binaryDocument}>
-        <Pencil size={15} aria-hidden="true" />
-        <span>Edit</span>
-      </button>
-      <button class:active={mode === "view" || binaryDocument} aria-pressed={mode === "view" || binaryDocument} onclick={() => setMode("view")} title="Ansehen (Strg/Cmd+Umschalt+R)" disabled={binaryDocument}>
-        <Eye size={15} aria-hidden="true" />
-        <span>View</span>
-      </button>
-      <button class:active={mode === "split" && !binaryDocument} aria-pressed={mode === "split" && !binaryDocument} onclick={() => setMode("split")} title="Geteilt (Strg/Cmd+Umschalt+P)" disabled={binaryDocument}>
-        <Columns2 size={15} aria-hidden="true" />
-        <span>Split</span>
-      </button>
-    </div>
-
-    <button
-      class="splitscreen-button"
-      class:active={multiPane || Boolean(splitMenu)}
-      aria-haspopup={multiPane ? "menu" : undefined}
-      aria-expanded={multiPane ? Boolean(splitMenu) : undefined}
-      aria-pressed={!multiPane ? false : undefined}
-      title={multiPane ? "Tab-Splitscreen verwalten" : "Dokumente nebeneinander anzeigen (Strg/Cmd+\\)"}
-      disabled={busy || installingUpdate}
-      onclick={(event) => {
-        if (!multiPane) {
-          addAnotherSplitPane();
-          return;
-        }
-        const rect = event.currentTarget.getBoundingClientRect();
-        splitMenu = splitMenu ? null : { x: rect.left, y: rect.bottom + 4 };
-      }}
-    >
-      <SquareSplitHorizontal size={14} aria-hidden="true" />
-      <span>{multiPane ? `Splitscreen (${panes.length})` : "Splitscreen"}</span>
-      {#if multiPane}<ChevronDown size={11} aria-hidden="true" />{/if}
-    </button>
-
-    <button
-      class="search-button"
-      class:active={Boolean(searchMenu)}
-      aria-haspopup="menu"
-      aria-expanded={Boolean(searchMenu)}
-      title="Suchen und Ersetzen (Strg/Cmd+F, Strg+H)"
-      disabled={!searchAvailable}
-      onclick={(event) => {
-        const rect = event.currentTarget.getBoundingClientRect();
-        searchMenu = searchMenu ? null : { x: rect.left, y: rect.bottom + 4 };
-      }}
-    >
-      <Search size={14} aria-hidden="true" />
-      <span>Suchen</span>
-      <ChevronDown size={11} aria-hidden="true" />
-    </button>
-
-    {#if syncAvailable}
-      <button
-        class="sync-toggle"
-        class:active={effectiveSyncMode !== "off"}
-        aria-pressed={effectiveSyncMode !== "off"}
-        title={effectiveSyncMode === "off" ? "Scroll-Synchronisation für diesen Tab einschalten" : "Scroll-Synchronisation für diesen Tab ausschalten"}
-        onclick={togglePreviewSync}
-      >
-        <ArrowDownUp size={14} aria-hidden="true" />
-        <span>Sync {effectiveSyncMode === "off" ? "aus" : "an"}</span>
-      </button>
-    {/if}
-
-    <FileTypeSelector
-      fileName={document.name}
-      disabled={busy || binaryDocument || restoring}
-      onChange={updateFileType}
-    />
-    <button
-      class="icon-button settings-button"
-      class:active={updateOpen}
-      title="Auf Updates prüfen (Strg/Cmd+Umschalt+U)"
-      onclick={() => {
-        settingsOpen = false;
-        updateOpen = true;
-      }}
-    >
-      <CircleArrowUp size={17} aria-hidden="true" />
-      <span class="sr-only">Auf Updates prüfen</span>
-    </button>
-    <button class="icon-button settings-button" class:active={settingsOpen} title="Einstellungen (Strg/Cmd+,)" onclick={() => {
-      updateOpen = false;
-      settingsOpen = true;
-    }}>
-      <Settings2 size={17} aria-hidden="true" />
-      <span class="sr-only">Einstellungen öffnen</span>
-    </button>
-  </nav>
+  <WorkspaceToolbar
+    documentName={document.name}
+    untitled={document.untitled}
+    {dirty}
+    {binaryDocument}
+    {restoring}
+    {busy}
+    {installingUpdate}
+    {mode}
+    {multiPane}
+    paneCount={panes.length}
+    splitMenuOpen={Boolean(splitMenu)}
+    {searchAvailable}
+    searchMenuOpen={Boolean(searchMenu)}
+    {syncAvailable}
+    {effectiveSyncMode}
+    {updateOpen}
+    {settingsOpen}
+    onNewDocument={newDocument}
+    onNewWindow={() => void openNewWindow()}
+    onOpenDocument={() => void openDocument()}
+    onSave={(forceDialog) => void saveCurrent(forceDialog)}
+    onModeChange={setMode}
+    onSplitClick={(rect) => {
+      if (!multiPane) { addAnotherSplitPane(); return; }
+      splitMenu = splitMenu ? null : { x: rect.left, y: rect.bottom + 4 };
+    }}
+    onSearchClick={(rect) => {
+      searchMenu = searchMenu ? null : { x: rect.left, y: rect.bottom + 4 };
+    }}
+    onToggleSync={togglePreviewSync}
+    onUpdateFileType={updateFileType}
+    onOpenUpdate={() => { settingsOpen = false; updateOpen = true; }}
+    onOpenSettings={() => { updateOpen = false; settingsOpen = true; }}
+  />
 
   <DocumentTabs
     tabs={tabItems}
@@ -2198,6 +1974,7 @@
           {busy}
           {installingUpdate}
           {desktop}
+          ready={workspaceReady}
           session={editorSession(sessionKey(paneTab))}
           previewScrollMemory={previewMemory(paneTab.id)}
           onFocus={() => focusPane(pane.id)}
@@ -2244,37 +2021,21 @@
     </div>
   {/if}
 
-  <footer class="statusbar">
-    {#if binaryDocument}
-      <span>{document.fileType.label}</span>
-      <span>{formatBytes(document.size)}</span>
-      <span>{document.binary?.mime}</span>
-      <span>Schreibgeschützt</span>
-    {:else}
-    <span>{lineCount.toLocaleString("de-DE")} Zeilen</span>
-    <span>{wordCount.toLocaleString("de-DE")} Wörter</span>
-    <span>Ln {cursorLine}, Sp {cursorColumn}</span>
-    {#if selectedCharacters > 0}<span>{selectedCharacters} ausgewählt</span>{/if}
-    <label class="encoding-control" title="Datei mit anderer Kodierung neu lesen (keine Konvertierung)">
-      <span class="sr-only">Mit Kodierung neu öffnen</span>
-      <select disabled={document.untitled || busy || installingUpdate || restoring} value={document.encoding} onchange={(event) => { const selected = event.currentTarget.value; event.currentTarget.value = document.encoding; void reopenEncoding(selected); }}>
-        {#each [...new Set([document.encoding, "UTF-8", "UTF-16LE", "UTF-16BE", "windows-1252", "windows-1251", "Shift_JIS", "GB18030", "EUC-KR", "ISO-8859-15"])] as encoding}
-          <option value={encoding}>{encoding}</option>
-        {/each}
-        <option value="">Automatisch erkennen</option>
-      </select>{document.hasBom ? " BOM" : ""}
-    </label>
-    <span>{lineEndingLabel(document.lineEnding)}</span>
-    {#if document.readOnly}<span class="warning">Schreibgeschützte Datei</span>{/if}
-    {#if document.lossy}<span class="warning">Kodierung mit Ersatzzeichen</span>{/if}
-    {/if}
-    {#if settings.debugMode}
-      <span class="debug-badge" title={runtimeInfo.userAgent}>DEBUG v{APP_VERSION}</span>
-      <span title={runtimeInfo.userAgent}>{runtimeInfo.platform} · {runtimeInfo.engine}</span>
-      <span>{document.fileType.kind} · {document.content.length.toLocaleString("de-DE")} Zeichen · {tabs.length} Tabs</span>
-    {/if}
-    <span class="path" title={document.path}>{document.path || "Noch nicht gespeichert"}</span>
-  </footer>
+  <WorkspaceStatusbar
+    {document}
+    {binaryDocument}
+    {busy}
+    {installingUpdate}
+    {restoring}
+    {cursorLine}
+    {cursorColumn}
+    {selectedCharacters}
+    debugMode={settings.debugMode}
+    light={activeTheme === "light"}
+    {runtimeInfo}
+    tabCount={tabs.length}
+    onReopenEncoding={(selected) => void reopenEncoding(selected)}
+  />
 
   {#if toast}
     <div class="toast" role="status">
@@ -2284,63 +2045,29 @@
     </div>
   {/if}
 
-  {#if contextMenu}
-    <ContextMenu
-      items={tabMenu(contextMenu.tabId)}
-      x={contextMenu.x}
-      y={contextMenu.y}
-      label="Tab-Aktionen"
-      light={activeTheme === "light"}
-      onClose={() => (contextMenu = null)}
-    />
-  {/if}
-
-  {#if searchMenu}
-    <ContextMenu
-      items={searchMenuEntries()}
-      x={searchMenu.x}
-      y={searchMenu.y}
-      label="Suchen und Ersetzen"
-      light={activeTheme === "light"}
-      onClose={() => (searchMenu = null)}
-    />
-  {/if}
-
-  {#if splitMenu}
-    <ContextMenu
-      items={splitMenuEntries()}
-      x={splitMenu.x}
-      y={splitMenu.y}
-      label="Tab-Splitscreen"
-      light={activeTheme === "light"}
-      onClose={() => (splitMenu = null)}
-    />
-  {/if}
-
-  {#if closeDialog}
-    <CloseTabsDialog request={closeDialog} light={activeTheme === "light"} />
-  {/if}
-
-  {#if settingsOpen}
-    <SettingsPanel
-      {settings}
-      {activeTheme}
-      onChange={updateSettings}
-      onClose={() => (settingsOpen = false)}
-      onReset={restoreSettings}
-    />
-  {/if}
-
-  {#if updateOpen}
-    <UpdatePanel
-      {activeTheme}
-      hasUnsavedChanges={dirtyCount > 0}
-      unsavedCount={dirtyCount}
-      onSave={saveAllDirtyDocuments}
-      onInstalling={(value) => (installingUpdate = value)}
-      onClose={() => (updateOpen = false)}
-    />
-  {/if}
+  <WorkspaceOverlays
+    {activeTheme}
+    {contextMenu}
+    tabMenuEntries={contextMenu ? tabMenu(contextMenu.tabId) : []}
+    {searchMenu}
+    searchMenuEntries={searchMenu ? searchMenuEntries() : []}
+    {splitMenu}
+    splitMenuEntries={splitMenu ? splitMenuEntries() : []}
+    {closeDialog}
+    {settingsOpen}
+    {settings}
+    {updateOpen}
+    {dirtyCount}
+    onCloseContextMenu={() => (contextMenu = null)}
+    onCloseSearchMenu={() => (searchMenu = null)}
+    onCloseSplitMenu={() => (splitMenu = null)}
+    onSettingsChange={updateSettings}
+    onSettingsClose={() => (settingsOpen = false)}
+    onSettingsReset={restoreSettings}
+    onSaveAllDirty={saveAllDirtyDocuments}
+    onInstallingChange={(value) => (installingUpdate = value)}
+    onUpdateClose={() => (updateOpen = false)}
+  />
 </main>
 
 <style>
@@ -2362,8 +2089,6 @@
     --danger: #ef8b91;
     --mono: var(--font-mono);
   }
-
-  .encoding-control select { max-width: 125px; border: 0; color: inherit; background: var(--chrome); font: inherit; cursor: pointer; }
 
   .app-shell {
     display: grid;
@@ -2398,14 +2123,9 @@
     transition: transform 120ms ease;
   }
 
-  .titlebar,
-  .toolbar,
-  .statusbar {
+  .titlebar {
     display: flex;
     align-items: center;
-  }
-
-  .titlebar {
     gap: 9px;
     min-width: 0;
     padding: 0 14px;
@@ -2458,25 +2178,6 @@
     font-size: 11px;
   }
 
-  .toolbar {
-    gap: 12px;
-    padding: 0 10px;
-    border-bottom: 1px solid var(--border);
-    background: var(--surface);
-  }
-
-  .tool-group,
-  .mode-switch {
-    display: flex;
-    align-items: center;
-  }
-
-  .tool-group {
-    gap: 2px;
-    padding-right: 12px;
-    border-right: 1px solid var(--border);
-  }
-
   button {
     border: 0;
     cursor: pointer;
@@ -2490,105 +2191,6 @@
   button:disabled {
     cursor: default;
     opacity: 0.38;
-  }
-
-  .icon-button {
-    display: grid;
-    width: 32px;
-    height: 32px;
-    place-items: center;
-    border-radius: 6px;
-    color: var(--text-muted);
-    background: transparent;
-  }
-
-  .icon-button:hover:not(:disabled),
-  .icon-button.active {
-    color: var(--text);
-    background: var(--surface-hover);
-  }
-
-  .settings-button {
-    margin-left: -6px;
-  }
-
-  .mode-switch {
-    gap: 2px;
-    padding: 3px;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    background: var(--inset);
-  }
-
-  .mode-switch button {
-    display: flex;
-    height: 28px;
-    align-items: center;
-    gap: 6px;
-    padding: 0 10px;
-    border-radius: 5px;
-    color: var(--text-muted);
-    background: transparent;
-    font-size: 11px;
-  }
-
-  .mode-switch button:hover,
-  .mode-switch button.active {
-    color: var(--text);
-  }
-
-  .mode-switch button.active {
-    background: var(--surface-raised);
-    box-shadow: 0 1px 4px rgb(0 0 0 / 24%);
-  }
-
-  .splitscreen-button,
-  .search-button {
-    display: flex;
-    height: 30px;
-    align-items: center;
-    gap: 6px;
-    margin-left: -4px;
-    padding: 0 9px 0 10px;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    color: var(--text-muted);
-    background: var(--inset);
-    font-size: 11px;
-  }
-
-  .splitscreen-button:hover:not(:disabled),
-  .splitscreen-button.active,
-  .search-button:hover:not(:disabled),
-  .search-button.active {
-    color: var(--text);
-  }
-
-  .splitscreen-button.active {
-    border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
-  }
-
-  .sync-toggle {
-    display: flex;
-    height: 30px;
-    align-items: center;
-    gap: 6px;
-    margin-left: -4px;
-    padding: 0 10px;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    color: var(--text-muted);
-    background: var(--inset);
-    font-size: 11px;
-  }
-
-  .sync-toggle:hover,
-  .sync-toggle.active {
-    color: var(--text);
-  }
-
-  .sync-toggle.active {
-    border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
   }
 
   .error-banner {
@@ -2712,69 +2314,9 @@
     background: rgb(242 244 251 / 94%);
   }
 
-  .statusbar {
-    gap: 13px;
-    min-width: 0;
-    padding: 0 10px;
-    border-top: 1px solid var(--border);
-    color: var(--status-text);
-    background: var(--chrome);
-    font-size: 10px;
-  }
-
-  .path {
-    overflow: hidden;
-    margin-left: auto;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .warning {
-    color: #e6bd72;
-  }
-
-  .debug-badge {
-    padding: 2px 5px;
-    border: 1px solid #5367d2;
-    border-radius: 4px;
-    color: #c6ceff;
-    background: #26305f;
-    font-weight: 750;
-    letter-spacing: 0.04em;
-  }
-
-  .light .debug-badge {
-    border-color: #8290d8;
-    color: #33428c;
-    background: #e5e9ff;
-  }
-
-  .sr-only {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    padding: 0;
-    overflow: hidden;
-    clip: rect(0, 0, 0, 0);
-    white-space: nowrap;
-    border: 0;
-  }
-
   @media (max-width: 720px) {
     .document-title {
       margin-left: 4px;
-    }
-
-    .mode-switch span,
-    .splitscreen-button span,
-    .search-button span,
-    .sync-toggle span,
-    .statusbar span:nth-child(2) {
-      display: none;
-    }
-
-    .mode-switch button {
-      padding: 0 8px;
     }
   }
 </style>

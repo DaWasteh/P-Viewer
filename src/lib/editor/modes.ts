@@ -9,6 +9,12 @@ interface SimpleState {
   inComment: boolean;
 }
 
+interface CommentState {
+  inComment: boolean;
+}
+
+type TokenRule = readonly [RegExp, string | null];
+
 function startSimpleState(): SimpleState {
   return { inString: null, inComment: false };
 }
@@ -23,6 +29,72 @@ function readString(stream: StringStream, quote: string, allowEscape = true): bo
     if (character === quote) return true;
   }
   return false;
+}
+
+function matchRules(stream: StringStream, rules: readonly TokenRule[]): string | null | undefined {
+  for (const [pattern, token] of rules) {
+    if (stream.match(pattern)) return token;
+  }
+  return undefined;
+}
+
+function continueDelimited(stream: StringStream, state: CommentState, endPattern: RegExp, token: string): string | null {
+  if (!state.inComment) return null;
+  if (stream.match(endPattern)) state.inComment = false;
+  else stream.skipToEnd();
+  return token;
+}
+
+function startDelimited(stream: StringStream, state: CommentState, open: RegExp, close: RegExp, token: string): string | null {
+  if (!stream.match(open)) return null;
+  if (!stream.match(close)) state.inComment = true;
+  return token;
+}
+
+function consumeHashOrBlockComment(stream: StringStream, state: CommentState, linePattern: RegExp): string | null {
+  const resumed = continueDelimited(stream, state, /^[\s\S]*?\*\//, "comment");
+  if (resumed) return resumed;
+  if (stream.eatSpace()) return "";
+  if (stream.match(linePattern)) return "comment";
+  return startDelimited(stream, state, /^\/\*/, /^[\s\S]*?\*\//, "comment");
+}
+
+function consumeTail(stream: StringStream, operatorPattern: RegExp): string | null {
+  if (stream.match(operatorPattern)) return "operator";
+  if (stream.match(/^[{}()[\]]/)) return "bracket";
+  stream.next();
+  return null;
+}
+
+function continueMultilineString(stream: StringStream, state: SimpleState): string | null {
+  const quote = state.inString;
+  if (!quote) return null;
+  while (!stream.eol()) {
+    const character = stream.next();
+    if (character === "\\") {
+      stream.next();
+      continue;
+    }
+    if (character === quote[0] && (quote.length === 1 || stream.match(quote.slice(1)))) {
+      state.inString = null;
+      return "string";
+    }
+  }
+  return "string";
+}
+
+function continueNixIndentedString(stream: StringStream, state: SimpleState): string | null {
+  if (state.inString !== "''") return null;
+  // Indented strings end at `''` unless escaped as `'''` or `''$`.
+  while (!stream.eol()) {
+    if (stream.match(/^'''|^''\$|^''\\/)) continue;
+    if (stream.match(/^''/)) {
+      state.inString = null;
+      return "string";
+    }
+    stream.next();
+  }
+  return "string";
 }
 
 const batchKeywords = new Set([
@@ -98,6 +170,17 @@ const batchKeywords = new Set([
   "con",
 ]);
 
+const batchRules: readonly TokenRule[] = [
+  [/^%~?[\w*]+%?/, "variableName"],
+  [/^![\w]+!/, "variableName"],
+  [/^%%?~?[A-Za-z]/, "variableName"],
+  [/^"(?:[^"\n])*"?/, "string"],
+  [/^[&|<>]+/, "operator"],
+  [/^@/, "keyword"],
+  [/^\d+/, "number"],
+  [/^\/[A-Za-z?]+/, "attributeName"],
+];
+
 const batchParser: StreamParser<SimpleState> = {
   name: "batch",
   startState: startSimpleState,
@@ -107,17 +190,10 @@ const batchParser: StreamParser<SimpleState> = {
       if (stream.match(/^\s*:[A-Za-z_][\w-]*/)) return "labelName";
     }
     if (stream.eatSpace()) return null;
-    if (stream.match(/^%~?[\w*]+%?/)) return "variableName";
-    if (stream.match(/^![\w]+!/)) return "variableName";
-    if (stream.match(/^%%?~?[A-Za-z]/)) return "variableName";
-    if (stream.match(/^"(?:[^"\n])*"?/)) return "string";
-    if (stream.match(/^[&|<>]+/)) return "operator";
-    if (stream.match(/^@/)) return "keyword";
-    if (stream.match(/^\d+/)) return "number";
-    if (stream.match(/^\/[A-Za-z?]+/)) return "attributeName";
+    const matched = matchRules(stream, batchRules);
+    if (matched !== undefined) return matched;
     if (stream.match(/^[A-Za-z_][\w.-]*/)) {
-      const word = stream.current().toLowerCase();
-      return batchKeywords.has(word) ? "keyword" : null;
+      return batchKeywords.has(stream.current().toLowerCase()) ? "keyword" : null;
     }
     stream.next();
     return null;
@@ -125,25 +201,33 @@ const batchParser: StreamParser<SimpleState> = {
   languageData: { commentTokens: { line: "REM" } },
 };
 
+const makefileSolRules: readonly TokenRule[] = [
+  [/^#.*$/, "comment"],
+  [/^\t/, null],
+  [/^(?:\.PHONY|\.SUFFIXES|\.DEFAULT|\.PRECIOUS|\.INTERMEDIATE|\.SECONDARY|\.DELETE_ON_ERROR|\.IGNORE|\.SILENT|\.EXPORT_ALL_VARIABLES|\.NOTPARALLEL|\.ONESHELL|\.POSIX)\b/, "keyword"],
+  [/^(?:include|-include|sinclude|ifeq|ifneq|ifdef|ifndef|else|endif|define|endef|export|unexport|override|vpath)\b/, "keyword"],
+  [/^[^\s:=#][^:=#]*(?=:(?!=))/, "className"],
+];
+
+const makefileRules: readonly TokenRule[] = [
+  [/^#.*$/, "comment"],
+  [/^\$\([^)]*\)|^\$\{[^}]*\}|^\$[@<^*?%+|]/, "variableName"],
+  [/^(?::=|\?=|\+=|!=|::=|=)/, "operator"],
+  [/^"(?:[^"\\]|\\.)*"?|^'(?:[^'\\]|\\.)*'?/, "string"],
+  [/^@|^-(?=\S)/, "operator"],
+];
+
 const makefileParser: StreamParser<SimpleState> = {
   name: "makefile",
   startState: startSimpleState,
   token(stream) {
-    if (stream.sol() && stream.match(/^#.*$/)) return "comment";
-    if (stream.sol() && stream.match(/^\t/)) return null;
-    if (stream.sol() && stream.match(/^(?:\.PHONY|\.SUFFIXES|\.DEFAULT|\.PRECIOUS|\.INTERMEDIATE|\.SECONDARY|\.DELETE_ON_ERROR|\.IGNORE|\.SILENT|\.EXPORT_ALL_VARIABLES|\.NOTPARALLEL|\.ONESHELL|\.POSIX)\b/)) {
-      return "keyword";
+    if (stream.sol()) {
+      const solMatched = matchRules(stream, makefileSolRules);
+      if (solMatched !== undefined) return solMatched;
     }
-    if (stream.sol() && stream.match(/^(?:include|-include|sinclude|ifeq|ifneq|ifdef|ifndef|else|endif|define|endef|export|unexport|override|vpath)\b/)) {
-      return "keyword";
-    }
-    if (stream.sol() && stream.match(/^[^\s:=#][^:=#]*(?=:(?!=))/)) return "className";
     if (stream.eatSpace()) return null;
-    if (stream.match(/^#.*$/)) return "comment";
-    if (stream.match(/^\$\([^)]*\)|^\$\{[^}]*\}|^\$[@<^*?%+|]/)) return "variableName";
-    if (stream.match(/^(?::=|\?=|\+=|!=|::=|=)/)) return "operator";
-    if (stream.match(/^"(?:[^"\\]|\\.)*"?|^'(?:[^'\\]|\\.)*'?/)) return "string";
-    if (stream.match(/^@|^-(?=\S)/)) return "operator";
+    const matched = matchRules(stream, makefileRules);
+    if (matched !== undefined) return matched;
     stream.next();
     return null;
   },
@@ -172,40 +256,32 @@ const graphqlKeywords = new Set([
   "null",
 ]);
 
+const graphqlRules: readonly TokenRule[] = [
+  [/^#.*$/, "comment"],
+  [/^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/, "number"],
+  [/^\$[A-Za-z_]\w*/, "variableName"],
+  [/^@[A-Za-z_]\w*/, "annotation"],
+];
+
 const graphqlParser: StreamParser<SimpleState> = {
   name: "graphql",
   startState: startSimpleState,
   token(stream, state) {
-    if (state.inComment) {
-      if (stream.match(/^[\s\S]*?"""/)) state.inComment = false;
-      else stream.skipToEnd();
-      return "docString";
-    }
+    const docResumed = continueDelimited(stream, state, /^[\s\S]*?"""/, "docString");
+    if (docResumed) return docResumed;
     if (stream.eatSpace()) return null;
-    if (stream.match(/^#.*$/)) return "comment";
-    if (stream.match(/^"""/)) {
-      if (!stream.match(/^[\s\S]*?"""/)) state.inComment = true;
-      return "docString";
-    }
-    if (stream.match(/^"/)) {
-      readString(stream, '"');
-      return "string";
-    }
-    if (stream.match(/^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/)) return "number";
-    if (stream.match(/^\$[A-Za-z_]\w*/)) return "variableName";
-    if (stream.match(/^@[A-Za-z_]\w*/)) return "annotation";
+    const docStarted = startDelimited(stream, state, /^"""/, /^[\s\S]*?"""/, "docString");
+    if (docStarted) return docStarted;
+    if (stream.match(/^"/)) { readString(stream, '"'); return "string"; }
+    const matched = matchRules(stream, graphqlRules);
+    if (matched !== undefined) return matched;
     if (stream.match(/^[A-Za-z_]\w*/)) {
       const word = stream.current();
       if (graphqlKeywords.has(word)) return "keyword";
       if (/^[A-Z]/.test(word)) return "typeName";
-      if (stream.match(/^\s*:/, false)) return "propertyName";
-      return null;
+      return stream.match(/^\s*:/, false) ? "propertyName" : null;
     }
-    if (stream.match(/^\.\.\./)) return "operator";
-    if (stream.match(/^[!=:|&]/)) return "operator";
-    if (stream.match(/^[{}()[\]]/)) return "bracket";
-    stream.next();
-    return null;
+    return consumeTail(stream, /^\.\.\.|^[!=:|&]/);
   },
   languageData: { commentTokens: { line: "#" } },
 };
@@ -264,65 +340,42 @@ const elixirKeywords = new Set([
   "__CALLER__",
 ]);
 
+const elixirRules: readonly TokenRule[] = [
+  [/^#.*$/, "comment"],
+  [/^@[a-z_]\w*/, "meta"],
+  [/^~[a-zA-Z](?:\/(?:[^\/\\]|\\.)*\/|\|(?:[^|\\]|\\.)*\||"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\((?:[^)\\]|\\.)*\)|\[(?:[^\]\\]|\\.)*\]|\{(?:[^}\\]|\\.)*\}|<(?:[^>\\]|\\.)*>)[a-zA-Z]*/, "special(string)"],
+  [/^:(?:"(?:[^"\\]|\\.)*"|[a-zA-Z_]\w*[?!]?|[+\-*\/<>=!&|^~@]+)/, "atom"],
+  [/^\?(?:\\.|.)/, "character"],
+  [/^0[xX][0-9a-fA-F_]+|^0[bB][01_]+|^0[oO][0-7_]+|^\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?/, "number"],
+  [/^[A-Z][\w.]*/, "typeName"],
+];
+
+function matchElixirString(stream: StringStream, state: SimpleState): string | null {
+  if (stream.match(/^"""|^'''/)) { state.inString = stream.current(); return "string"; }
+  if (stream.match(/^~[a-zA-Z]"""/)) { state.inString = '"""'; return "string"; }
+  if (stream.match(/^"/)) { if (!readString(stream, '"')) state.inString = '"'; return "string"; }
+  if (stream.match(/^'/)) { readString(stream, "'"); return "string"; }
+  return null;
+}
+
 const elixirParser: StreamParser<SimpleState> = {
   name: "elixir",
   startState: startSimpleState,
   token(stream, state) {
-    if (state.inString) {
-      const quote = state.inString;
-      while (!stream.eol()) {
-        const character = stream.next();
-        if (character === "\\") {
-          stream.next();
-          continue;
-        }
-        if (character === quote[0] && (quote.length === 1 || stream.match(quote.slice(1)))) {
-          state.inString = null;
-          return "string";
-        }
-      }
-      return "string";
-    }
+    const resumed = continueMultilineString(stream, state);
+    if (resumed) return resumed;
     if (stream.eatSpace()) return null;
-    if (stream.match(/^#.*$/)) return "comment";
-    if (stream.match(/^@[a-z_]\w*/)) return "meta";
-    if (stream.match(/^"""|^'''/)) {
-      state.inString = stream.current();
-      return "string";
-    }
-    if (stream.match(/^~[a-zA-Z]"""/)) {
-      state.inString = '"""';
-      return "string";
-    }
-    if (stream.match(/^~[a-zA-Z](?:\/(?:[^\/\\]|\\.)*\/|\|(?:[^|\\]|\\.)*\||"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\((?:[^)\\]|\\.)*\)|\[(?:[^\]\\]|\\.)*\]|\{(?:[^}\\]|\\.)*\}|<(?:[^>\\]|\\.)*>)[a-zA-Z]*/)) {
-      return "special(string)";
-    }
-    if (stream.match(/^"/)) {
-      if (!readString(stream, '"')) state.inString = '"';
-      return "string";
-    }
-    if (stream.match(/^'/)) {
-      readString(stream, "'");
-      return "string";
-    }
-    if (stream.match(/^:(?:"(?:[^"\\]|\\.)*"|[a-zA-Z_]\w*[?!]?|[+\-*\/<>=!&|^~@]+)/)) return "atom";
-    if (stream.match(/^\?(?:\\.|.)/)) return "character";
-    if (stream.match(/^0[xX][0-9a-fA-F_]+|^0[bB][01_]+|^0[oO][0-7_]+|^\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?/)) {
-      return "number";
-    }
-    if (stream.match(/^[A-Z][\w.]*/)) return "typeName";
+    const str = matchElixirString(stream, state);
+    if (str) return str;
+    const matched = matchRules(stream, elixirRules);
+    if (matched !== undefined) return matched;
     if (stream.match(/^[a-z_]\w*[?!]?/)) {
       const word = stream.current();
       if (elixirKeywords.has(word)) return "keyword";
       if (stream.match(/^:(?!:)/, false)) return "atom";
       return stream.peek() === "(" ? "function(variableName)" : null;
     }
-    if (stream.match(/^(?:\|>|->|<-|=>|<>|\+\+|--|\.\.|::|==|!=|===|!==|<=|>=|&&|\|\||\\\\|<<|>>|[+\-*\/=<>!&|^~%.])/)) {
-      return "operator";
-    }
-    if (stream.match(/^[{}()[\]]/)) return "bracket";
-    stream.next();
-    return null;
+    return consumeTail(stream, /^(?:\|>|->|<-|=>|<>|\+\+|--|\.\.|::|==|!=|===|!==|<=|>=|&&|\|\||\\\\|<<|>>|[+\-*\/=<>!&|^~%.])/);
   },
   languageData: { commentTokens: { line: "#" } },
 };
@@ -416,50 +469,36 @@ const hclKeywords = new Set([
   "endfor",
 ]);
 
+function classifyWord(stream: StringStream, word: string, keywords: ReadonlySet<string>, allowCalls: boolean): string {
+  if (word === "true" || word === "false" || word === "null") return "atom";
+  if (keywords.has(word) && !allowCalls) return "keyword";
+  if (stream.match(/^\s*=(?!=)/, false)) return "propertyName";
+  if (allowCalls && stream.match(/^\s*\(/, false)) return "function(variableName)";
+  return keywords.has(word) ? "keyword" : "variableName";
+}
+
 // HashiCorp Configuration Language (Terraform, Packer, Nomad, Vault, Consul).
 const hclParser: StreamParser<HclState> = {
   name: "hcl",
   startState: () => ({ inComment: false, heredoc: null }),
   token(stream, state) {
     if (state.heredoc !== null) {
-      if (stream.sol() && stream.match(new RegExp(`^\\s*${state.heredoc}\\s*$`))) state.heredoc = null;
-      else stream.skipToEnd();
+      if (stream.sol() && stream.string.trim() === state.heredoc) {
+        stream.skipToEnd();
+        state.heredoc = null;
+      } else {
+        stream.skipToEnd();
+      }
       return "string";
     }
-    if (state.inComment) {
-      if (stream.match(/^[\s\S]*?\*\//)) state.inComment = false;
-      else stream.skipToEnd();
-      return "comment";
-    }
-    if (stream.eatSpace()) return null;
-    if (stream.match(/^(?:#|\/\/).*$/)) return "comment";
-    if (stream.match(/^\/\*/)) {
-      if (!stream.match(/^[\s\S]*?\*\//)) state.inComment = true;
-      return "comment";
-    }
+    const comment = consumeHashOrBlockComment(stream, state, /^(?:#|\/\/).*$/);
+    if (comment !== null) return comment || null;
     const heredoc = stream.match(/^<<-?([A-Za-z_][\w-]*)/) as RegExpMatchArray | null;
-    if (heredoc) {
-      state.heredoc = heredoc[1];
-      return "string";
-    }
-    if (stream.match(/^"/)) {
-      readString(stream, '"');
-      return "string";
-    }
+    if (heredoc) { state.heredoc = heredoc[1]; return "string"; }
+    if (stream.match(/^"/)) { readString(stream, '"'); return "string"; }
     if (stream.match(/^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/)) return "number";
-    if (stream.match(/^[A-Za-z_][\w-]*/)) {
-      const word = stream.current();
-      if (word === "true" || word === "false" || word === "null") return "atom";
-      if (stream.match(/^\s*=(?!=)/, false)) return "propertyName";
-      if (stream.match(/^\s*\(/, false)) return "function(variableName)";
-      if (stream.match(/^\s*(?:"|\{)/, false) && hclKeywords.has(word)) return "keyword";
-      if (hclKeywords.has(word)) return "keyword";
-      return "variableName";
-    }
-    if (stream.match(/^(?:==|!=|<=|>=|&&|\|\||=>|\.\.\.|[+\-*\/%<>!?:=.])/)) return "operator";
-    if (stream.match(/^[{}()[\]]/)) return "bracket";
-    stream.next();
-    return null;
+    if (stream.match(/^[A-Za-z_][\w-]*/)) return classifyWord(stream, stream.current(), hclKeywords, true);
+    return consumeTail(stream, /^(?:==|!=|<=|>=|&&|\|\||=>|\.\.\.|[+\-*\/%<>!?:=.])/);
   },
   languageData: { commentTokens: { line: "#", block: { open: "/*", close: "*/" } } },
 };
@@ -482,54 +521,20 @@ const nixParser: StreamParser<SimpleState> = {
   name: "nix",
   startState: startSimpleState,
   token(stream, state) {
-    if (state.inString === "''") {
-      // Indented strings end at `''` unless escaped as `'''` or `''$`.
-      while (!stream.eol()) {
-        if (stream.match(/^'''|^''\$|^''\\/)) continue;
-        if (stream.match(/^''/)) {
-          state.inString = null;
-          return "string";
-        }
-        stream.next();
-      }
-      return "string";
-    }
+    const indented = continueNixIndentedString(stream, state);
+    if (indented) return indented;
     if (state.inString === '"') {
       if (readString(stream, '"')) state.inString = null;
       return "string";
     }
-    if (state.inComment) {
-      if (stream.match(/^[\s\S]*?\*\//)) state.inComment = false;
-      else stream.skipToEnd();
-      return "comment";
-    }
-    if (stream.eatSpace()) return null;
-    if (stream.match(/^#.*$/)) return "comment";
-    if (stream.match(/^\/\*/)) {
-      if (!stream.match(/^[\s\S]*?\*\//)) state.inComment = true;
-      return "comment";
-    }
-    if (stream.match(/^''/)) {
-      state.inString = "''";
-      return "string";
-    }
-    if (stream.match(/^"/)) {
-      if (!readString(stream, '"')) state.inString = '"';
-      return "string";
-    }
+    const comment = consumeHashOrBlockComment(stream, state, /^#.*$/);
+    if (comment !== null) return comment || null;
+    if (stream.match(/^''/)) { state.inString = "''"; return "string"; }
+    if (stream.match(/^"/)) { if (!readString(stream, '"')) state.inString = '"'; return "string"; }
     if (stream.match(/^(?:~?\/|\.\.?\/)[\w.+\-\/]*|^<[\w.+\-\/]+>/)) return "special(string)";
     if (stream.match(/^\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/)) return "number";
-    if (stream.match(/^[A-Za-z_][\w'-]*/)) {
-      const word = stream.current();
-      if (nixKeywords.has(word)) return "keyword";
-      if (word === "true" || word === "false" || word === "null") return "atom";
-      if (stream.match(/^\s*=(?!=)/, false)) return "propertyName";
-      return "variableName";
-    }
-    if (stream.match(/^(?:\+\+|\/\/|->|==|!=|<=|>=|&&|\|\||[+\-*\/<>!?=@:.])/)) return "operator";
-    if (stream.match(/^[{}()[\]]/)) return "bracket";
-    stream.next();
-    return null;
+    if (stream.match(/^[A-Za-z_][\w'-]*/)) return classifyWord(stream, stream.current(), nixKeywords, false);
+    return consumeTail(stream, /^(?:\+\+|\/\/|->|==|!=|<=|>=|&&|\|\||[+\-*\/<>!?=@:.])/);
   },
   languageData: { commentTokens: { line: "#", block: { open: "/*", close: "*/" } } },
 };
@@ -616,37 +621,35 @@ const vimKeywords = new Set([
   "in",
 ]);
 
+const vimRules: readonly TokenRule[] = [
+  [/^'(?:[^']|'')*'/, "string"],
+  [/^<[A-Za-z][\w-]*>/, "special(string)"],
+  [/^[gsvlbwta]:[A-Za-z_]\w*|^&[A-Za-z_]\w*|^\$[A-Za-z_]\w*/, "variableName"],
+  [/^-?\d+(?:\.\d+)?/, "number"],
+];
+
 const vimParser: StreamParser<SimpleState> = {
   name: "vim",
   startState: startSimpleState,
   token(stream) {
     if (stream.sol() && stream.match(/^\s*".*$/)) return "comment";
     if (stream.eatSpace()) return null;
-    if (stream.match(/^"/)) {
-      readString(stream, '"');
-      return "string";
-    }
-    if (stream.match(/^'(?:[^']|'')*'/)) return "string";
-    if (stream.match(/^<[A-Za-z][\w-]*>/)) return "special(string)";
-    if (stream.match(/^[gsvlbwta]:[A-Za-z_]\w*|^&[A-Za-z_]\w*|^\$[A-Za-z_]\w*/)) return "variableName";
-    if (stream.match(/^-?\d+(?:\.\d+)?/)) return "number";
+    if (stream.match(/^"/)) { readString(stream, '"'); return "string"; }
+    const matched = matchRules(stream, vimRules);
+    if (matched !== undefined) return matched;
     if (stream.match(/^[A-Za-z_][\w#]*!?/)) {
       const word = stream.current();
       if (vimKeywords.has(word)) return "keyword";
-      if (stream.match(/^\s*\(/, false)) return "function(variableName)";
-      return null;
+      return stream.match(/^\s*\(/, false) ? "function(variableName)" : null;
     }
-    if (stream.match(/^(?:==|!=|=~|!~|>=|<=|\.\.|[+\-*\/%<>=.!?:|])/)) return "operator";
-    if (stream.match(/^[{}()[\]]/)) return "bracket";
-    stream.next();
-    return null;
+    return consumeTail(stream, /^(?:==|!=|=~|!~|>=|<=|\.\.|[+\-*\/%<>=.!?:|])/);
   },
   languageData: { commentTokens: { line: '"' } },
 };
 
 const cache = new Map<string, StreamLanguage<unknown>>();
 
-export const CUSTOM_LANGUAGE_IDS = ["batch", "makefile", "graphql", "elixir", "bibtex", "ignore", "csv", "hcl", "nix", "vim"] as const;
+const CUSTOM_LANGUAGE_IDS = ["batch", "makefile", "graphql", "elixir", "bibtex", "ignore", "csv", "hcl", "nix", "vim"] as const;
 export type CustomLanguageId = (typeof CUSTOM_LANGUAGE_IDS)[number];
 
 const parsers: Record<CustomLanguageId, StreamParser<any>> = {

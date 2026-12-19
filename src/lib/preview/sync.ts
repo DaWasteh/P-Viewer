@@ -262,7 +262,10 @@ export class PreviewSyncController {
   }
 
   private cancel(): void {
-    cancelAnimationFrame(this.frame);
+    if (this.frame && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(this.frame);
+    }
+    this.frame = 0;
   }
 
   syncEditorToPreview(): void {

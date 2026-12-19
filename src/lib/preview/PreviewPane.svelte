@@ -1,7 +1,13 @@
 <script lang="ts">
-  import type { Component } from "svelte";
-  import EditorPane from "$lib/editor/EditorPane.svelte";
+  import { untrack, type Component } from "svelte";
   import { rememberScroll } from "./scrollMemory";
+  import {
+    getCachedEditorPane,
+    getCachedPreview,
+    hasSpecializedPreview,
+    loadEditorPane,
+    loadPreviewComponent,
+  } from "./previewLoader";
   import type { DocumentKind, FileTypeInfo } from "$lib/files/types";
   import type { PreviewSyncController } from "./sync";
 
@@ -41,25 +47,15 @@
     onWideModeChange = () => undefined,
   }: Props = $props();
 
-  let SpecializedPreview = $state.raw<Component<any> | null>(null);
+  let SpecializedPreview = $state.raw<Component<any> | null>(untrack(() => getCachedPreview(fileType.kind)));
+  let CodeEditorPane = $state.raw<Component<any> | null>(getCachedEditorPane());
   let previewLoading = $state(false);
   let previewLoadError = $state("");
   let previewRequest = 0;
 
-  const PREVIEW_LOADERS: Partial<Record<DocumentKind, () => Promise<{ default: Component<any> }>>> = {
-    markdown: () => import("./MarkdownPreview.svelte"),
-    json: () => import("./JsonPreview.svelte"),
-    notebook: () => import("./NotebookPreview.svelte"),
-    latex: () => import("./LatexPreview.svelte"),
-    html: () => import("./HtmlPreview.svelte"),
-    svg: () => import("./SvgPreview.svelte"),
-    csv: () => import("./CsvPreview.svelte"),
-    image: () => import("./ImagePreview.svelte"),
-    pdf: () => import("./PdfPreview.svelte"),
-  };
   const PROSE_KINDS = new Set<DocumentKind>(["markdown", "latex", "notebook"]);
 
-  const specialized = $derived(fileType.kind in PREVIEW_LOADERS);
+  const specialized = $derived(hasSpecializedPreview(fileType.kind));
   const sourceNotice = $derived(
     fileType.language === "astro"
       ? "Astro-Quelltextansicht – Frontmatter und Projektcode werden nicht ausgeführt."
@@ -71,20 +67,27 @@
   $effect(() => {
     const kind = fileType.kind;
     const request = ++previewRequest;
-    SpecializedPreview = null;
     previewLoadError = "";
 
-    const loader = PREVIEW_LOADERS[kind];
-    if (!loader) {
+    const cached = getCachedPreview(kind);
+    if (cached) {
+      SpecializedPreview = cached;
+      previewLoading = false;
+      return;
+    }
+
+    SpecializedPreview = null;
+    const pending = loadPreviewComponent(kind);
+    if (!pending) {
       previewLoading = false;
       return;
     }
 
     previewLoading = true;
-    void loader()
-      .then((module) => {
+    void pending
+      .then((component) => {
         if (request !== previewRequest) return;
-        SpecializedPreview = module.default as Component<any>;
+        SpecializedPreview = component;
       })
       .catch((error) => {
         if (request !== previewRequest) return;
@@ -93,6 +96,14 @@
       .finally(() => {
         if (request === previewRequest) previewLoading = false;
       });
+  });
+
+  $effect(() => {
+    if (fileType.kind === "code" && !CodeEditorPane) {
+      void loadEditorPane().then((component) => {
+        CodeEditorPane = component;
+      });
+    }
   });
 </script>
 
@@ -127,14 +138,16 @@
     {#if sourceNotice}
       <div class:light={theme === "light"} class="source-notice">{sourceNotice}</div>
     {/if}
-    <EditorPane
-      value={content}
-      {fileName}
-      readOnly
-      {theme}
-      fontSize={editorFontSize}
-      {wordWrap}
-    />
+    {#if CodeEditorPane}
+      <CodeEditorPane
+        value={content}
+        {fileName}
+        readOnly
+        {theme}
+        fontSize={editorFontSize}
+        {wordWrap}
+      />
+    {/if}
   </div>
 {:else}
   <div class:light={theme === "light"} class:wide={previewWideMode} class:monospace={/\.(?:log|srt|vtt|ass|ssa|sha256|md5|pem|crt|csr|pub|asc|sln)$/i.test(fileName)} class="text-preview" use:rememberScroll={scrollMemory}>

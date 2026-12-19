@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { anchorForLine, lineToOffset, normalizeAnchors, offsetToLine, type SourceAnchor } from "./sync";
+import { describe, expect, it, vi } from "vitest";
+import { PreviewSyncController, anchorForLine, lineToOffset, normalizeAnchors, offsetToLine, type SourceAnchor } from "./sync";
 
 // # Title (1) · paragraph (3-4) · image (6, 600 px tall) · list 8-10 with items 8, 9, 10 · code 12-20
 const anchors: SourceAnchor[] = normalizeAnchors([
@@ -55,5 +55,53 @@ describe("source anchors", () => {
     expect(cleaned.map((anchor) => anchor.start)).toEqual([1, 5]);
     expect(anchorForLine(anchors, 9)?.height).toBe(30);
     expect(anchorForLine(anchors, 11)?.start).toBe(10);
+  });
+
+  it("wires editor and preview adapters through PreviewSyncController", () => {
+    const createScroller = () => {
+      const listeners = new Map<string, Set<() => void>>();
+      return {
+        scrollTop: 0,
+        clientHeight: 200,
+        scrollTo: vi.fn(({ top }: { top: number }) => {
+          scroller.scrollTop = top;
+        }),
+        addEventListener: (type: string, fn: () => void) => {
+          listeners.set(type, (listeners.get(type) ?? new Set()).add(fn));
+        },
+        removeEventListener: (type: string, fn: () => void) => {
+          listeners.get(type)?.delete(fn);
+        },
+      };
+    };
+    const scroller = createScroller();
+    const previewScroller = createScroller();
+    const revealLine = vi.fn();
+    const flashLine = vi.fn();
+    const controller = new PreviewSyncController();
+    controller.configure({ active: true, mode: "bidirectional", clickNavigation: true });
+
+    const detachEditor = controller.attachEditor({
+      scroller: scroller as unknown as HTMLElement,
+      topLine: () => 1,
+      lineCount: () => 25,
+      scrollToLine: vi.fn(),
+      revealLine,
+    });
+    const detachPreview = controller.attachPreview({
+      scroller: previewScroller as unknown as HTMLElement,
+      anchors: () => anchors,
+      flashLine,
+    });
+
+    expect(controller.navigateToSource(9)).toBe(true);
+    expect(revealLine).toHaveBeenCalledWith(9);
+    controller.revealInPreview(16);
+    expect(previewScroller.scrollTo).toHaveBeenCalled();
+    expect(flashLine).toHaveBeenCalledWith(16);
+
+    detachEditor();
+    detachPreview();
+    expect(controller.navigateToSource(9)).toBe(false);
   });
 });

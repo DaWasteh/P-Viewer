@@ -1,18 +1,15 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, type Component } from "svelte";
   import { basicSetup } from "codemirror";
   import { indentWithTab } from "@codemirror/commands";
-  import { Compartment, EditorSelection, EditorState, Prec, StateEffect, StateField } from "@codemirror/state";
+  import { Compartment, EditorSelection, EditorState, Prec, StateEffect, StateField, type Extension } from "@codemirror/state";
   import { Decoration, EditorView, keymap, type DecorationSet } from "@codemirror/view";
-  import { oneDark } from "@codemirror/theme-one-dark";
   import { loadLanguageForFile } from "./languages";
   import { gutterLineSelection } from "./lineSelection";
-  import { restoreEditorState, type EditorSession } from "./session";
-  import FormattingToolbar from "./FormattingToolbar.svelte";
+  import { captureEditorView, restoreEditorState, type EditorSession } from "./session";
   import { findReplace } from "./findReplace";
-  import BatchReplaceDialog from "./BatchReplaceDialog.svelte";
-  import { loadReplaceHistory, rememberRun, saveReplaceHistory } from "./batchReplace";
-  import { toggleInline, type FormatCommand, type FormatDialect } from "./formatting";
+  import { editorThemeExtensions } from "./theme";
+  import type { FormatCommand, FormatDialect } from "./formatting";
   import type { PreviewSyncController } from "$lib/preview/sync";
 
   interface CursorPosition {
@@ -55,15 +52,41 @@
     onCursorChange = () => undefined,
   }: Props = $props();
 
+  interface ToolbarApi {
+    run: (command: FormatCommand) => boolean;
+    openLinkDialog: () => boolean;
+  }
+
   let host: HTMLDivElement;
   let view = $state.raw<EditorView | null>(null);
-  let toolbar = $state<FormattingToolbar | null>(null);
+  let toolbar = $state<ToolbarApi | null>(null);
+  let FormattingToolbarComponent = $state.raw<Component<any, ToolbarApi> | null>(null);
+  let BatchReplaceDialogComponent = $state.raw<Component<any> | null>(null);
+  let toggleInlineFn: ((format: "bold" | "italic" | "strikethrough" | "code", dialect: FormatDialect) => FormatCommand) | null = null;
   let syncingFromParent = false;
   let batchDialog = $state<{ initialRules: string } | null>(null);
+
+  $effect(() => {
+    if (formatting && !FormattingToolbarComponent) {
+      void Promise.all([import("./FormattingToolbar.svelte"), import("./formatting")]).then(([toolbarMod, fmtMod]) => {
+        FormattingToolbarComponent = toolbarMod.default as Component<any, ToolbarApi>;
+        toggleInlineFn = fmtMod.toggleInline;
+      });
+    }
+  });
+
+  $effect(() => {
+    if (batchDialog && !BatchReplaceDialogComponent) {
+      void import("./BatchReplaceDialog.svelte").then((mod) => {
+        BatchReplaceDialogComponent = mod.default as Component<any>;
+      });
+    }
+  });
 
   /** A plain "Alle ersetzen" also joins the replacement history. */
   async function rememberReplaceAll(query: { search: string; replace: string; caseSensitive: boolean; wholeWord: boolean; regexp: boolean }): Promise<void> {
     const separator = query.search.includes("=>") || query.replace.includes("=>") ? "\t" : " => ";
+    const { loadReplaceHistory, rememberRun, saveReplaceHistory } = await import("./batchReplace");
     const history = await loadReplaceHistory();
     await saveReplaceHistory(
       rememberRun(history, {
@@ -98,81 +121,6 @@
     provide: (field) => EditorView.decorations.from(field),
   });
 
-  function editorTheme(mode: "dark" | "light", size: number) {
-    const dark = mode === "dark";
-    return EditorView.theme(
-      {
-        "&": {
-          height: "100%",
-          color: dark ? "#dfe2ea" : "#232733",
-          backgroundColor: dark ? "#111318" : "#fbfbfc",
-          fontSize: `${size}px`,
-        },
-        ".cm-scroller": {
-          overflow: "auto",
-          fontFamily:
-            'var(--font-mono, "JetBrains Mono", "Cascadia Code", monospace)',
-          lineHeight: "1.65",
-        },
-        ".cm-content": {
-          minHeight: "100%",
-          padding: "16px 0 70px",
-          caretColor: dark ? "#9ba8ff" : "#465dd2",
-        },
-        ".cm-line": { padding: "0 18px 0 8px" },
-        ".cm-gutters": {
-          borderRight: `1px solid ${dark ? "#272b34" : "#e1e3e9"}`,
-          color: dark ? "#626a79" : "#969cab",
-          backgroundColor: dark ? "#13161b" : "#f5f6f8",
-        },
-        ".cm-activeLine": {
-          backgroundColor: dark ? "#171b23" : "#f2f4fa",
-        },
-        ".cm-activeLineGutter": {
-          color: dark ? "#aeb5c3" : "#525968",
-          backgroundColor: dark ? "#1a1e27" : "#e9ebf2",
-        },
-        ".cm-selectionBackground, &.cm-focused .cm-selectionBackground, ::selection": {
-          backgroundColor: dark ? "#39447a !important" : "#cdd5ff !important",
-        },
-        // Inactive native selections would otherwise use the system's white highlight text.
-        "::selection": { color: dark ? "#f1f3f8" : "#232733" },
-        ".cm-cursor, .cm-dropCursor": {
-          borderLeftColor: dark ? "#9ba8ff" : "#465dd2",
-        },
-        ".cm-foldPlaceholder": {
-          border: "0",
-          color: dark ? "#9ba4b6" : "#636b7a",
-          backgroundColor: dark ? "#262b36" : "#e7e9ef",
-        },
-        ".cm-tooltip": {
-          border: `1px solid ${dark ? "#363b48" : "#d4d7df"}`,
-          color: dark ? "#e7e9ef" : "#252934",
-          backgroundColor: dark ? "#1d2028" : "#ffffff",
-        },
-        ".cm-tooltip.cm-tooltip-autocomplete > ul > li[aria-selected]": {
-          color: dark ? "#fff" : "#1e2538",
-          backgroundColor: dark ? "#39447a" : "#dce2ff",
-        },
-        ".cm-sync-flash": {
-          backgroundColor: dark ? "#2d3766 !important" : "#dde3ff !important",
-        },
-        "&.cm-focused": { outline: "none" },
-      },
-      { dark },
-    );
-  }
-
-  function themeExtensions(mode: "dark" | "light", size: number) {
-    // First theme wins at equal specificity. Keep One Dark's syntax/content palette,
-    // but give the line-number rail its own darker, readable surface.
-    const darkGutter = EditorView.theme({
-      ".cm-gutters": { backgroundColor: "#1e2229", color: "#929bab", borderRight: "1px solid #303640" },
-      ".cm-activeLineGutter": { backgroundColor: "#252a33", color: "#c5ccd8" },
-    }, { dark: true });
-    return mode === "dark" ? [darkGutter, oneDark, editorTheme(mode, size)] : [editorTheme(mode, size)];
-  }
-
   function reportCursor(editor: EditorView): void {
     const selection = editor.state.selection.main;
     const line = editor.state.doc.lineAt(selection.head);
@@ -184,9 +132,16 @@
   }
 
   /** Formatting shortcuts only act where the toolbar is offered. */
-  function format(command: (dialect: FormatDialect) => FormatCommand): boolean {
+  function formatInline(kind: "bold" | "italic" | "strikethrough" | "code"): boolean {
     if (!formatting || readOnly || !toolbar) return false;
-    return toolbar.run(command(formatting));
+    if (toggleInlineFn) return toolbar.run(toggleInlineFn(kind, formatting));
+    const activeDialect = formatting;
+    const activeToolbar = toolbar;
+    void import("./formatting").then(({ toggleInline }) => {
+      toggleInlineFn = toggleInline;
+      activeToolbar.run(toggleInline(kind, activeDialect));
+    });
+    return true;
   }
 
   let flashTimer = 0;
@@ -230,56 +185,59 @@
     }, 650);
   }
 
+  function buildExtensions(): Extension[] {
+    return [
+      basicSetup,
+      gutterLineSelection(),
+      // Above basicSetup: Mod-i is otherwise "select parent syntax".
+      Prec.high(keymap.of([
+        { key: "Mod-b", run: () => formatInline("bold") },
+        { key: "Mod-i", run: () => formatInline("italic") },
+        { key: "Mod-Shift-x", run: () => formatInline("strikethrough") },
+        { key: "Mod-e", run: () => formatInline("code") },
+        { key: "Mod-k", run: () => Boolean(formatting && !readOnly && toolbar?.openLinkDialog()) },
+      ])),
+      keymap.of([indentWithTab]),
+      findReplace({
+        onBatch: (_view, initialRules) => { if (!readOnly) batchDialog = { initialRules }; },
+        onReplaceAll: (query) => void rememberReplaceAll(query),
+      }),
+      flashField,
+      languageCompartment.of([]),
+      readOnlyCompartment.of(EditorState.readOnly.of(readOnly)),
+      editableCompartment.of(EditorView.editable.of(!readOnly)),
+      themeCompartment.of(editorThemeExtensions(theme, fontSize)),
+      wrappingCompartment.of(wordWrap ? EditorView.lineWrapping : []),
+      spellcheckCompartment.of(EditorView.contentAttributes.of({ spellcheck: String(spellcheck) })),
+      EditorView.updateListener.of((update) => {
+        if (update.docChanged && !syncingFromParent) {
+          onChange(update.state.doc.toString());
+          sync?.editorInteracted();
+        }
+        if (update.docChanged || update.selectionSet) reportCursor(update.view);
+        if (update.transactions.some((transaction) => transaction.isUserEvent("select.pointer"))) {
+          sync?.revealInPreview(update.state.doc.lineAt(update.state.selection.main.head).number);
+        }
+      }),
+    ];
+  }
+
   onMount(() => {
     const mountedSession = session;
-    const startState = restoreEditorState(mountedSession, value, [
-        basicSetup,
-        gutterLineSelection(),
-        // Above basicSetup: Mod-i is otherwise "select parent syntax".
-        Prec.high(keymap.of([
-          { key: "Mod-b", run: () => format((dialect) => toggleInline("bold", dialect)) },
-          { key: "Mod-i", run: () => format((dialect) => toggleInline("italic", dialect)) },
-          { key: "Mod-Shift-x", run: () => format((dialect) => toggleInline("strikethrough", dialect)) },
-          { key: "Mod-e", run: () => format((dialect) => toggleInline("code", dialect)) },
-          { key: "Mod-k", run: () => Boolean(formatting && !readOnly && toolbar?.openLinkDialog()) },
-        ])),
-        keymap.of([indentWithTab]),
-        findReplace({
-          onBatch: (_view, initialRules) => {
-            if (!readOnly) batchDialog = { initialRules };
-          },
-          onReplaceAll: (query) => void rememberReplaceAll(query),
-        }),
-        flashField,
-        languageCompartment.of([]),
-        readOnlyCompartment.of(EditorState.readOnly.of(readOnly)),
-        editableCompartment.of(EditorView.editable.of(!readOnly)),
-        themeCompartment.of(themeExtensions(theme, fontSize)),
-        wrappingCompartment.of(wordWrap ? EditorView.lineWrapping : []),
-        spellcheckCompartment.of(
-          EditorView.contentAttributes.of({ spellcheck: String(spellcheck) }),
-        ),
-        EditorView.updateListener.of((update) => {
-          if (update.docChanged && !syncingFromParent) {
-            onChange(update.state.doc.toString());
-            sync?.editorInteracted();
-          }
-          if (update.docChanged || update.selectionSet) reportCursor(update.view);
-          // A click in the editor shows the matching part of the preview.
-          if (update.transactions.some((transaction) => transaction.isUserEvent("select.pointer"))) {
-            const line = update.state.doc.lineAt(update.state.selection.main.head).number;
-            sync?.revealInPreview(line);
-          }
-        }),
-      ]);
-
+    const startState = restoreEditorState(mountedSession, value, buildExtensions());
     view = new EditorView({ state: startState, parent: host });
     const editor = view;
-    if (mountedSession) mountedSession.view = editor;
-    editor.requestMeasure({ read: () => null, write: () => {
-      editor.scrollDOM.scrollTop = mountedSession?.scrollTop ?? 0;
-      editor.scrollDOM.scrollLeft = mountedSession?.scrollLeft ?? 0;
-    } });
+    if (mountedSession) {
+      mountedSession.view = editor;
+      mountedSession.capture = () => captureEditorView(mountedSession);
+    }
+    editor.requestMeasure({
+      read: () => null,
+      write: () => {
+        editor.scrollDOM.scrollTop = mountedSession?.scrollTop ?? 0;
+        editor.scrollDOM.scrollLeft = mountedSession?.scrollLeft ?? 0;
+      },
+    });
     reportCursor(view);
 
     return () => {
@@ -347,7 +305,7 @@
 
   $effect(() => {
     view?.dispatch({
-      effects: themeCompartment.reconfigure(themeExtensions(theme, fontSize)),
+      effects: themeCompartment.reconfigure(editorThemeExtensions(theme, fontSize)),
     });
   });
 
@@ -367,14 +325,14 @@
 </script>
 
 <div class="editor-shell">
-  {#if formatting}
-    <FormattingToolbar bind:this={toolbar} {view} dialect={formatting} disabled={readOnly} {documentPath} light={theme === "light"} />
+  {#if formatting && FormattingToolbarComponent}
+    <FormattingToolbarComponent bind:this={toolbar} {view} dialect={formatting} disabled={readOnly} {documentPath} light={theme === "light"} />
   {/if}
   <div class="editor-host" bind:this={host}></div>
 </div>
 
-{#if batchDialog && view}
-  <BatchReplaceDialog {view} initialRules={batchDialog.initialRules} light={theme === "light"} onClose={() => (batchDialog = null)} />
+{#if batchDialog && view && BatchReplaceDialogComponent}
+  <BatchReplaceDialogComponent {view} initialRules={batchDialog.initialRules} light={theme === "light"} onClose={() => (batchDialog = null)} />
 {/if}
 
 <style>

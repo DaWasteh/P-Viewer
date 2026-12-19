@@ -10,7 +10,7 @@ import {
   type LocalImagePayload,
 } from "$lib/files/localImages";
 
-export const MAX_HTML_PREVIEW_BYTES = 1024 * 1024;
+export const MAX_HTML_PREVIEW_BYTES = 4 * 1024 * 1024;
 
 export const HTML_PREVIEW_CSP = [
   "default-src 'none'",
@@ -309,6 +309,66 @@ a { color: inherit; text-decoration: underline dotted; }
 `;
 }
 
+function markFragmentImages(fragment: Root): void {
+  // Resource attributes are replaced with private markers before sanitizing. This
+  // ensures images hidden inside stripped elements never trigger native file reads.
+  visit(fragment, "element", (element: Element) => {
+    if (element.tagName !== "img") return;
+    delete element.properties.dataPreviewBlocked;
+    delete element.properties.dataPreviewSource;
+    const sourceValue = sourceProperty(element);
+    removeImageSource(element);
+    if (!sourceValue) return;
+    if (safeDataImagePattern.test(sourceValue)) element.properties.src = sourceValue;
+    else if (isRelativeImageSource(sourceValue)) element.properties.dataPreviewSource = sourceValue;
+    else element.properties.dataPreviewBlocked = "true";
+  });
+}
+
+function collectCleanImageStats(cleanTree: Root): { localSources: string[]; blocked: number } {
+  const localSources: string[] = [];
+  let blocked = 0;
+  visit(cleanTree, "element", (element: Element) => {
+    if (element.tagName !== "img") return;
+    if (element.properties.dataPreviewBlocked === "true") blocked += 1;
+    delete element.properties.dataPreviewBlocked;
+    const sourceValue = element.properties.dataPreviewSource;
+    if (typeof sourceValue === "string") localSources.push(sourceValue);
+  });
+  return { localSources, blocked };
+}
+
+async function hydrateLocalImages(
+  cleanTree: Root,
+  localSources: readonly string[],
+  resolveImages?: HtmlImageResolver,
+): Promise<{ resolved: number; blocked: number }> {
+  if (localSources.length === 0) return { resolved: 0, blocked: 0 };
+  if (!resolveImages) {
+    visit(cleanTree, "element", (element: Element) => { delete element.properties.dataPreviewSource; });
+    return { resolved: 0, blocked: localSources.length };
+  }
+  const payloads = await resolveImages([...new Set(localSources)]);
+  const bySource = new Map(payloads.map((payload) => [payload.source, payload]));
+  let resolved = 0;
+  let blocked = 0;
+  visit(cleanTree, "element", (element: Element) => {
+    if (element.tagName !== "img") return;
+    const sourceValue = element.properties.dataPreviewSource;
+    delete element.properties.dataPreviewSource;
+    if (typeof sourceValue !== "string") return;
+    const payload = bySource.get(sourceValue);
+    if (payload?.dataUrl && safeDataImagePattern.test(payload.dataUrl)) {
+      element.properties.src = payload.dataUrl;
+      if (payload.path) element.properties.title = payload.path;
+      resolved += 1;
+    } else {
+      blocked += 1;
+    }
+  });
+  return { resolved, blocked };
+}
+
 export async function renderHtmlPreview(
   source: string,
   theme: "dark" | "light" = "dark",
@@ -320,65 +380,13 @@ export async function renderHtmlPreview(
 
   const parsed = parser.parse(source) as Root;
   const { fragment, language } = controlledFragment(parsed);
-  let blockedResources = 0;
-  let resolvedImages = 0;
-
-  // Resource attributes are replaced with private markers before sanitizing. This
-  // ensures images hidden inside stripped elements never trigger native file reads.
-  visit(fragment, "element", (element: Element) => {
-    if (element.tagName !== "img") return;
-    delete element.properties.dataPreviewBlocked;
-    delete element.properties.dataPreviewSource;
-    const sourceValue = sourceProperty(element);
-    removeImageSource(element);
-    if (!sourceValue) return;
-    if (safeDataImagePattern.test(sourceValue)) {
-      element.properties.src = sourceValue;
-    } else if (isRelativeImageSource(sourceValue)) {
-      element.properties.dataPreviewSource = sourceValue;
-    } else {
-      element.properties.dataPreviewBlocked = "true";
-    }
-  });
+  markFragmentImages(fragment);
 
   const cleanTree = sanitizer.runSync(fragment) as Root;
-  const localSources: string[] = [];
-  visit(cleanTree, "element", (element: Element) => {
-    if (element.tagName !== "img") return;
-    if (element.properties.dataPreviewBlocked === "true") {
-      blockedResources += 1;
-    }
-    delete element.properties.dataPreviewBlocked;
-    const sourceValue = element.properties.dataPreviewSource;
-    if (typeof sourceValue === "string") localSources.push(sourceValue);
-  });
-
-  if (localSources.length > 0 && resolveImages) {
-    const payloads = await resolveImages([...new Set(localSources)]);
-    const bySource = new Map(payloads.map((payload) => [payload.source, payload]));
-    visit(cleanTree, "element", (element: Element) => {
-      if (element.tagName !== "img") return;
-      const sourceValue = element.properties.dataPreviewSource;
-      delete element.properties.dataPreviewSource;
-      if (typeof sourceValue !== "string") return;
-      const payload = bySource.get(sourceValue);
-      if (payload?.dataUrl && safeDataImagePattern.test(payload.dataUrl)) {
-        element.properties.src = payload.dataUrl;
-        if (payload.path) element.properties.title = payload.path;
-        resolvedImages += 1;
-      } else {
-        blockedResources += 1;
-      }
-    });
-  } else if (localSources.length > 0) {
-    blockedResources += localSources.length;
-    visit(cleanTree, "element", (element: Element) => {
-      delete element.properties.dataPreviewSource;
-    });
-  }
+  const stats = collectCleanImageStats(cleanTree);
+  const hydrated = await hydrateLocalImages(cleanTree, stats.localSources, resolveImages);
 
   const safeFragment = sanitizer.stringify(cleanTree);
   const document = `<!doctype html><html lang="${language}"><head><meta http-equiv="Content-Security-Policy" content="${HTML_PREVIEW_CSP}"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>P-Viewer HTML-Vorschau</title><style>${previewThemeCss(theme, fontSize)}</style></head><body>${safeFragment}</body></html>`;
-
-  return { document, blockedResources, resolvedImages };
+  return { document, blockedResources: stats.blocked + hydrated.blocked, resolvedImages: hydrated.resolved };
 }

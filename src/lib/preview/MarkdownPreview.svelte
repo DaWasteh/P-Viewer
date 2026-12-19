@@ -1,17 +1,32 @@
 <script lang="ts">
   import { tick, onMount } from "svelte";
   import { ChevronDown, ChevronsDownUp, ChevronsUpDown, ListTree, Maximize2 } from "@lucide/svelte";
-  import { isRelativeImageSource, readLocalImages } from "$lib/files/localImages";
   import { resolveDocumentReference } from "$lib/files/paths";
   import { rememberScroll } from "./scrollMemory";
   import { collectAnchors, type PreviewSyncController, type SourceAnchor } from "./sync";
-  import { invalidateTableMeasurements, layoutTables } from "./tableLayout";
+  import {
+    createLazyTableLayout,
+    invalidateTableMeasurements,
+    layoutTables,
+    type LazyTableLayout,
+  } from "./tableLayout";
+  import {
+    applyFoldVisibility,
+    copyCodeText,
+    decorateCodeBlocks,
+    decorateHeadings,
+    indexFragmentTargets,
+    isHeadingElement,
+    resolveLocalImagesIn,
+  } from "./markdownDom";
   import "katex/dist/katex.min.css";
   import "highlight.js/styles/github-dark-dimmed.css";
   import "./markdown-body.css";
   import {
     decodeMarkdownFragment,
-    renderMarkdownDocument,
+    planMarkdownRender,
+    renderMarkdownChunk,
+    type MarkdownChunk,
     type MarkdownHeading,
   } from "./markdown";
 
@@ -28,6 +43,11 @@
     onWideModeChange?: (wide: boolean) => void;
   }
 
+  interface RenderedChunkEntry {
+    index: number;
+    html: string;
+  }
+
   let {
     content,
     path = "",
@@ -41,6 +61,9 @@
   }: Props = $props();
 
   let rendered = $state("");
+  let renderedChunks = $state<RenderedChunkEntry[]>([]);
+  let chunkedMode = $state(false);
+  let totalChunks = $state(0);
   let headings = $state<MarkdownHeading[]>([]);
   let activeHeadingId = $state("");
   let renderError = $state("");
@@ -48,18 +71,61 @@
   let previewHost: HTMLDivElement;
   let articleScroll: HTMLDivElement;
   let outlineHost = $state<HTMLElement | null>(null);
+  let article = $state.raw<HTMLElement | null>(null);
+
   let layoutFrame = 0;
   let outlineFrame = 0;
+  let chunkTimer = 0;
+  let renderGeneration = 0;
+  let hasRenderedOnce = false;
+  let lastRenderedPath = "";
+
+  // Active progressive chunking state (plain non-reactive fields to avoid re-triggering effects).
+  let pendingChunks: MarkdownChunk[] = [];
+  let pendingReferenceBlock = "";
+  let pendingSlugCounts = new Map<string, number>();
+  let nextChunkIndex = 0;
+  let decoratedChunkCount = 0;
+  let allCollapsedState = false;
+  const fragmentMap = new Map<string, HTMLElement>();
+  let lazyTables: LazyTableLayout | null = null;
+
+  const LAZY_TABLE_THRESHOLD = 12;
+
+  function tableOptions() {
+    return { scroller: articleScroll, allowBreakout: !wideMode };
+  }
+
+  function resetLazyTables(): void {
+    lazyTables?.disconnect();
+    lazyTables = null;
+  }
+
+  function ensureLazyTables(): LazyTableLayout | null {
+    if (!article) return null;
+    lazyTables ??= createLazyTableLayout(article, tableOptions);
+    return lazyTables;
+  }
 
   function scheduleTableLayout(invalidate = false): void {
     if (!article) return;
-    if (invalidate) invalidateTableMeasurements(article);
+    if (invalidate && !lazyTables) invalidateTableMeasurements(article);
     cancelAnimationFrame(layoutFrame);
     layoutFrame = requestAnimationFrame(() => {
       if (!article) return;
-      layoutTables(article, { scroller: articleScroll, allowBreakout: !wideMode });
+      if (lazyTables) lazyTables.relayout(invalidate);
+      else layoutTables(article, tableOptions());
       invalidateAnchors();
     });
+  }
+
+  function fragmentTarget(id: string): HTMLElement | undefined {
+    const direct = fragmentMap.get(id) ?? fragmentMap.get(`user-content-${id}`);
+    if (direct?.isConnected) return direct;
+    if (!article) return undefined;
+    fragmentMap.clear();
+    indexFragmentTargets(article, fragmentMap);
+    return fragmentMap.get(id) ?? fragmentMap.get(`user-content-${id}`);
   }
 
   function updateActiveHeading(): void {
@@ -98,6 +164,8 @@
     return () => {
       cancelAnimationFrame(layoutFrame);
       cancelAnimationFrame(outlineFrame);
+      window.clearTimeout(chunkTimer);
+      resetLazyTables();
       observer.disconnect();
     };
   });
@@ -114,7 +182,6 @@
     };
   });
 
-  // Re-measure tables when font size changes; re-distribute when wideMode or outline changes.
   $effect(() => {
     fontSize;
     if (article) scheduleTableLayout(true);
@@ -146,17 +213,10 @@
   $effect(() => {
     const current = article;
     if (!current) return;
-    // Images and other late layout changes move everything below them.
     const observer = new ResizeObserver(() => invalidateAnchors());
     observer.observe(current);
-    const loaded = () => {
-      scheduleTableLayout(true);
-      invalidateAnchors();
-    };
-    const toggled = () => {
-      scheduleTableLayout(false);
-      invalidateAnchors();
-    };
+    const loaded = () => { scheduleTableLayout(true); invalidateAnchors(); };
+    const toggled = () => { scheduleTableLayout(false); invalidateAnchors(); };
     current.addEventListener("load", loaded, true);
     current.addEventListener("toggle", toggled, true);
     return () => {
@@ -166,7 +226,6 @@
     };
   });
 
-  /** The deepest rendered element that covers a source line. */
   function elementForLine(line: number): HTMLElement | null {
     let best: HTMLElement | null = null;
     for (const element of article?.querySelectorAll<HTMLElement>("[data-source-start]") ?? []) {
@@ -189,12 +248,10 @@
 
   const INTERACTIVE = "a[href], button, input, select, textarea, label, summary, details, [contenteditable='true']";
 
-  /** Preview → editor: plain clicks when enabled, Strg/Cmd+click always. */
   function navigateFromClick(event: MouseEvent, target: Element): boolean {
     if (!sync) return false;
     const forced = event.ctrlKey || event.metaKey;
     if (!forced && (!sync.clickNavigationEnabled || target.closest(INTERACTIVE))) return false;
-    // Selecting text to copy it must not move the editor.
     if (!forced && window.getSelection()?.isCollapsed === false) return false;
     const source = target.closest<HTMLElement>("[data-source-start]");
     if (!source) return false;
@@ -203,261 +260,226 @@
     event.preventDefault();
     return true;
   }
-  let article = $state.raw<HTMLElement | null>(null);
+
+  function renderNextChunkBatch(generation: number, budgetMs = 10, minChunks = 1): void {
+    if (generation !== renderGeneration || nextChunkIndex >= pendingChunks.length) return;
+    const started = performance.now();
+    const added: RenderedChunkEntry[] = [];
+    while (nextChunkIndex < pendingChunks.length) {
+      const chunk = pendingChunks[nextChunkIndex];
+      const out = renderMarkdownChunk(chunk, pendingSlugCounts, pendingReferenceBlock);
+      added.push({ index: chunk.index, html: out.html });
+      nextChunkIndex += 1;
+      if (added.length >= minChunks && performance.now() - started >= budgetMs) break;
+    }
+    if (added.length > 0) {
+      renderedChunks = [...renderedChunks, ...added];
+    }
+    if (nextChunkIndex < pendingChunks.length) {
+      chunkTimer = window.setTimeout(() => renderNextChunkBatch(generation, 10, 1), 0);
+    }
+  }
+
+  function ensureRenderedThrough(targetChunkIndex: number): void {
+    if (!chunkedMode || nextChunkIndex > targetChunkIndex) return;
+    window.clearTimeout(chunkTimer);
+    const generation = renderGeneration;
+    const added: RenderedChunkEntry[] = [];
+    const limit = Math.min(pendingChunks.length, targetChunkIndex + 1);
+    while (nextChunkIndex < limit) {
+      const chunk = pendingChunks[nextChunkIndex];
+      const out = renderMarkdownChunk(chunk, pendingSlugCounts, pendingReferenceBlock);
+      added.push({ index: chunk.index, html: out.html });
+      nextChunkIndex += 1;
+    }
+    if (added.length > 0) renderedChunks = [...renderedChunks, ...added];
+    if (nextChunkIndex < pendingChunks.length) {
+      chunkTimer = window.setTimeout(() => renderNextChunkBatch(generation, 10, 1), 0);
+    }
+  }
+
+  function executeRender(source: string): void {
+    window.clearTimeout(chunkTimer);
+    const generation = ++renderGeneration;
+    resetLazyTables();
+    fragmentMap.clear();
+    decoratedChunkCount = 0;
+    allCollapsedState = false;
+    pendingChunks = [];
+    pendingReferenceBlock = "";
+    pendingSlugCounts = new Map();
+    nextChunkIndex = 0;
+
+    try {
+      const plan = planMarkdownRender(source);
+      renderError = "";
+      if (plan.mode === "single") {
+        chunkedMode = false;
+        totalChunks = 0;
+        renderedChunks = [];
+        rendered = plan.html;
+        headings = plan.headings;
+      } else {
+        chunkedMode = true;
+        rendered = "";
+        pendingChunks = plan.chunks;
+        pendingReferenceBlock = plan.referenceBlock;
+        totalChunks = plan.chunks.length;
+        headings = plan.initialHeadings;
+        renderedChunks = [];
+        // Render the initial viewport immediately, then stream the rest in non-blocking slices.
+        renderNextChunkBatch(generation, 16, Math.min(2, plan.chunks.length));
+      }
+    } catch (error) {
+      chunkedMode = false;
+      totalChunks = 0;
+      renderedChunks = [];
+      rendered = "";
+      headings = [];
+      renderError = error instanceof Error ? error.message : String(error);
+    }
+  }
 
   $effect(() => {
     const source = content;
-    const timer = window.setTimeout(() => {
-      try {
-        const result = renderMarkdownDocument(source);
-        rendered = result.html;
-        headings = result.headings;
-        renderError = "";
-      } catch (error) {
-        renderError = error instanceof Error ? error.message : String(error);
-      }
-    }, 120);
-
-    return () => window.clearTimeout(timer);
+    const currentPath = path;
+    const immediate = !hasRenderedOnce || currentPath !== lastRenderedPath;
+    hasRenderedOnce = true;
+    lastRenderedPath = currentPath;
+    if (immediate) {
+      executeRender(source);
+      return () => window.clearTimeout(chunkTimer);
+    }
+    const delay = source.length > 80_000 ? 260 : 120;
+    const timer = window.setTimeout(() => executeRender(source), delay);
+    return () => {
+      window.clearTimeout(timer);
+      window.clearTimeout(chunkTimer);
+    };
   });
+
+  function decorateSingleArticle(): void {
+    if (!article) return;
+    article.onclick = handleArticleClick;
+    fragmentMap.clear();
+    decorateHeadings(article);
+    decorateCodeBlocks(article);
+    indexFragmentTargets(article, fragmentMap);
+    applyFoldVisibility(article);
+    const tableCount = article.querySelectorAll("table").length;
+    if (tableCount > LAZY_TABLE_THRESHOLD) {
+      ensureLazyTables()?.observe(article);
+    } else {
+      resetLazyTables();
+      layoutTables(article, tableOptions());
+    }
+    invalidateAnchors();
+    scheduleOutlineSync();
+    const currentPath = path;
+    void resolveLocalImagesIn(article, currentPath, () => path === currentPath);
+  }
+
+  function decorateNewChunks(): void {
+    if (!article) return;
+    article.onclick = handleArticleClick;
+    const chunkNodes = article.querySelectorAll<HTMLElement>(":scope > .md-chunk");
+    const lazy = ensureLazyTables();
+    const currentPath = path;
+    let addedAny = false;
+    for (let i = decoratedChunkCount; i < chunkNodes.length; i += 1) {
+      const chunkEl = chunkNodes[i];
+      decorateHeadings(chunkEl);
+      if (allCollapsedState) {
+        for (const heading of chunkEl.querySelectorAll<HTMLElement>(":scope > h1, :scope > h2, :scope > h3, :scope > h4, :scope > h5, :scope > h6")) {
+          heading.dataset.collapsed = "true";
+        }
+      }
+      decorateCodeBlocks(chunkEl);
+      indexFragmentTargets(chunkEl, fragmentMap);
+      lazy?.observe(chunkEl);
+      void resolveLocalImagesIn(chunkEl, currentPath, () => path === currentPath);
+      addedAny = true;
+    }
+    decoratedChunkCount = chunkNodes.length;
+    if (addedAny) {
+      if (allCollapsedState) applyFoldVisibility(article);
+      invalidateAnchors();
+      scheduleOutlineSync();
+    }
+  }
 
   $effect(() => {
     rendered;
     path;
-    if (!article) return;
-    void tick().then(decorateDocument);
+    if (chunkedMode || !article) return;
+    void tick().then(decorateSingleArticle);
   });
 
-  function isHeading(element: Element): element is HTMLHeadingElement {
-    return /^H[1-6]$/.test(element.tagName);
-  }
-
-  function headingLevel(heading: HTMLHeadingElement): number {
-    return Number(heading.tagName.slice(1));
-  }
-
-  async function copyCodeText(text: string): Promise<boolean> {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      try {
-        const area = document.createElement("textarea");
-        area.value = text;
-        area.style.position = "fixed";
-        area.style.opacity = "0";
-        document.body.append(area);
-        area.select();
-        const ok = document.execCommand("copy");
-        area.remove();
-        return ok;
-      } catch {
-        return false;
-      }
-    }
-  }
-
-  function decorateCodeBlocks(container: HTMLElement): void {
-    for (const pre of Array.from(container.querySelectorAll<HTMLPreElement>("pre"))) {
-      if (pre.parentElement?.classList.contains("code-block")) continue;
-      const parent = pre.parentElement;
-      if (!parent) continue;
-      const wrapper = document.createElement("div");
-      wrapper.className = "code-block";
-      parent.insertBefore(wrapper, pre);
-      wrapper.append(pre);
-
-      const tools = document.createElement("div");
-      tools.className = "code-block-tools";
-      const code = pre.querySelector("code");
-      const langMatch = code?.className.match(/\blanguage-([\w-]+)\b/);
-      if (langMatch && !/^(?:txt|text|plain|plaintext|nohighlight)$/i.test(langMatch[1])) {
-        const badge = document.createElement("span");
-        badge.className = "code-block-lang";
-        badge.textContent = langMatch[1];
-        tools.append(badge);
-      }
-      const copyButton = document.createElement("button");
-      copyButton.type = "button";
-      copyButton.className = "code-copy-button";
-      copyButton.setAttribute("aria-label", "Codeblock kopieren");
-      copyButton.title = "Code in die Zwischenablage kopieren";
-      copyButton.textContent = "Kopieren";
-      tools.append(copyButton);
-      wrapper.prepend(tools);
-    }
-  }
-
-  function decorateDocument(): void {
-    if (!article) return;
-    article.onclick = handleArticleClick;
-    for (const heading of article.querySelectorAll<HTMLHeadingElement>(":scope > h1, :scope > h2, :scope > h3, :scope > h4, :scope > h5, :scope > h6")) {
-      if (heading.querySelector(":scope > .heading-fold")) continue;
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "heading-fold";
-      button.setAttribute("aria-label", `Abschnitt ${heading.textContent ?? ""} einklappen`);
-      button.setAttribute("aria-expanded", "true");
-      button.innerHTML = "<span aria-hidden=\"true\">⌄</span>";
-      heading.prepend(button);
-    }
-    decorateCodeBlocks(article);
-    updateFoldVisibility();
-    layoutTables(article, { scroller: articleScroll, allowBreakout: !wideMode });
-    scheduleOutlineSync();
-    void resolveLocalImages();
-  }
-
-  async function resolveLocalImages(): Promise<void> {
-    if (!article) return;
-    // A <picture> source wins over its <img>, but a relative one cannot load
-    // from the app origin; dropping it lets the resolved <img> show instead.
-    for (const source of article.querySelectorAll<HTMLSourceElement>("picture > source[srcset]")) {
-      const candidate = source.getAttribute("srcset")?.trim().split(/\s+/)[0] ?? "";
-      if (isRelativeImageSource(candidate)) source.remove();
-    }
-    if (!path) return;
-    const currentArticle = article;
-    const currentPath = path;
-    const images = Array.from(currentArticle.querySelectorAll<HTMLImageElement>("img"));
-    const pending = images
-      .map((image) => ({ image, source: image.dataset.localSource ?? image.getAttribute("src") ?? "" }))
-      .filter(({ image, source }) => isRelativeImageSource(source) && (image.dataset.localSource !== source || image.dataset.localPath !== currentPath));
-    if (pending.length === 0) return;
-
-    for (const { image, source } of pending) {
-      image.dataset.localSource = source;
-      image.dataset.localPath = currentPath;
-      image.removeAttribute("src");
-      image.classList.add("local-image-loading");
-    }
-
-    try {
-      const payloads = await readLocalImages(currentPath, pending.map(({ source }) => source));
-      const bySource = new Map(payloads.map((payload) => [payload.source, payload]));
-      for (const { image, source } of pending) {
-        if (!image.isConnected || path !== currentPath || image.dataset.localPath !== currentPath || image.dataset.localSource !== source) continue;
-        const payload = bySource.get(source);
-        image.classList.remove("local-image-loading");
-        if (payload?.dataUrl) {
-          image.src = payload.dataUrl;
-          image.title = payload.path ?? source;
-          image.classList.remove("local-image-error");
-        } else {
-          image.removeAttribute("src");
-          image.classList.add("local-image-error");
-          image.title = payload?.error ?? "Lokales Bild konnte nicht geladen werden.";
-        }
-      }
-    } catch (error) {
-      for (const { image, source } of pending) {
-        if (!image.isConnected || path !== currentPath || image.dataset.localPath !== currentPath || image.dataset.localSource !== source) continue;
-        image.removeAttribute("src");
-        image.classList.remove("local-image-loading");
-        image.classList.add("local-image-error");
-        image.title = error instanceof Error ? error.message : String(error);
-      }
-    }
-  }
+  $effect(() => {
+    renderedChunks.length;
+    path;
+    if (!chunkedMode || !article) return;
+    void tick().then(decorateNewChunks);
+  });
 
   function updateFoldVisibility(): void {
     if (!article) return;
-    const collapsedLevels: number[] = [];
-
-    for (const element of Array.from(article.children)) {
-      if (isHeading(element)) {
-        const level = headingLevel(element);
-        while (
-          collapsedLevels.length > 0 &&
-          collapsedLevels[collapsedLevels.length - 1] >= level
-        ) {
-          collapsedLevels.pop();
-        }
-        element.hidden = collapsedLevels.length > 0;
-        const button = element.querySelector<HTMLButtonElement>(":scope > .heading-fold");
-        const collapsed = element.dataset.collapsed === "true";
-        button?.setAttribute("aria-expanded", String(!collapsed));
-        if (collapsed) collapsedLevels.push(level);
-      } else {
-        (element as HTMLElement).hidden = collapsedLevels.length > 0;
-      }
-    }
-    layoutTables(article, { scroller: articleScroll, allowBreakout: !wideMode });
+    applyFoldVisibility(article);
+    scheduleTableLayout(false);
     invalidateAnchors();
     scheduleOutlineSync();
   }
 
   function setAllCollapsed(collapsed: boolean): void {
     if (!article) return;
-    for (const heading of article.querySelectorAll<HTMLElement>(":scope > h1, :scope > h2, :scope > h3, :scope > h4, :scope > h5, :scope > h6")) {
+    allCollapsedState = collapsed;
+    const selector = chunkedMode
+      ? ":scope > .md-chunk > h1, :scope > .md-chunk > h2, :scope > .md-chunk > h3, :scope > .md-chunk > h4, :scope > .md-chunk > h5, :scope > .md-chunk > h6"
+      : ":scope > h1, :scope > h2, :scope > h3, :scope > h4, :scope > h5, :scope > h6";
+    for (const heading of article.querySelectorAll<HTMLElement>(selector)) {
       if (collapsed) heading.dataset.collapsed = "true";
       else delete heading.dataset.collapsed;
     }
     updateFoldVisibility();
   }
 
-  /** Heading ids first, then ids and anchor names from raw HTML, which carry GitHub's `user-content-` prefix. */
-  function fragmentTarget(id: string): HTMLElement | undefined {
-    const elements = Array.from(article?.querySelectorAll<HTMLElement>("[id], a[name]") ?? []);
-    for (const candidate of [id, `user-content-${id}`]) {
-      const match = elements.find((element) => element.id === candidate || element.getAttribute("name") === candidate);
-      if (match) return match;
+  async function openHeading(id: string, chunkIndex?: number): Promise<void> {
+    if (chunkedMode) {
+      const targetChunk = chunkIndex ?? headings.find((entry) => entry.id === id)?.chunkIndex;
+      if (targetChunk !== undefined) ensureRenderedThrough(targetChunk);
+      else if (nextChunkIndex < pendingChunks.length) ensureRenderedThrough(pendingChunks.length - 1);
     }
-    return undefined;
-  }
-
-  async function openHeading(id: string): Promise<void> {
-    setAllCollapsed(false);
+    await tick();
+    if (allCollapsedState) setAllCollapsed(false);
     await tick();
     fragmentTarget(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
   }
 
-  function handleArticleClick(event: MouseEvent): void {
-    const target = event.target as Element;
-    const copyButton = target.closest<HTMLButtonElement>(".code-copy-button");
-    if (copyButton) {
-      const codeBlock = copyButton.closest(".code-block");
-      const text = codeBlock?.querySelector("pre code")?.textContent ?? codeBlock?.querySelector("pre")?.textContent ?? "";
-      const tools = copyButton.closest<HTMLElement>(".code-block-tools");
-      void copyCodeText(text).then((copied) => {
-        if (!copied || !copyButton.isConnected) return;
-        copyButton.textContent = "Kopiert";
-        copyButton.dataset.copied = "true";
-        if (tools) tools.dataset.copied = "true";
-        window.setTimeout(() => {
-          if (!copyButton.isConnected) return;
-          copyButton.textContent = "Kopieren";
-          delete copyButton.dataset.copied;
-          if (tools) delete tools.dataset.copied;
-        }, 1_500);
-      });
-      return;
-    }
+  function handleCodeCopy(copyButton: HTMLButtonElement): void {
+    const codeBlock = copyButton.closest(".code-block");
+    const text = codeBlock?.querySelector("pre code")?.textContent ?? codeBlock?.querySelector("pre")?.textContent ?? "";
+    const tools = copyButton.closest<HTMLElement>(".code-block-tools");
+    void copyCodeText(text).then((copied) => {
+      if (!copied || !copyButton.isConnected) return;
+      copyButton.textContent = "Kopiert";
+      copyButton.dataset.copied = "true";
+      if (tools) tools.dataset.copied = "true";
+      window.setTimeout(() => {
+        if (!copyButton.isConnected) return;
+        copyButton.textContent = "Kopieren";
+        delete copyButton.dataset.copied;
+        if (tools) delete tools.dataset.copied;
+      }, 1_500);
+    });
+  }
 
-    const foldButton = target.closest<HTMLButtonElement>(".heading-fold");
-    if (foldButton) {
-      const heading = foldButton.parentElement;
-      if (heading && isHeading(heading)) {
-        if (heading.dataset.collapsed === "true") delete heading.dataset.collapsed;
-        else heading.dataset.collapsed = "true";
-        updateFoldVisibility();
-      }
-      return;
-    }
-
-    if ((event.ctrlKey || event.metaKey) && navigateFromClick(event, target)) return;
-    const anchor = target.closest<HTMLAnchorElement>("a[href]");
-    if (!anchor) {
-      navigateFromClick(event, target);
-      return;
-    }
+  function handleAnchorClick(event: MouseEvent, anchor: HTMLAnchorElement): void {
     const href = anchor.getAttribute("href") ?? "";
     if (href.startsWith("#")) {
       event.preventDefault();
       void openHeading(decodeMarkdownFragment(href.slice(1)));
       return;
     }
-
     if (/^(https?:|mailto:)/i.test(href)) {
       event.preventDefault();
       if ("__TAURI_INTERNALS__" in window) {
@@ -467,10 +489,30 @@
       }
       return;
     }
-
     event.preventDefault();
     const resolved = resolveDocumentReference(path, href);
     if (resolved) onOpenPath(resolved);
+  }
+
+  function handleArticleClick(event: MouseEvent): void {
+    const target = event.target as Element;
+    const copyButton = target.closest<HTMLButtonElement>(".code-copy-button");
+    if (copyButton) { handleCodeCopy(copyButton); return; }
+
+    const foldButton = target.closest<HTMLButtonElement>(".heading-fold");
+    if (foldButton) {
+      const heading = foldButton.parentElement;
+      if (heading && isHeadingElement(heading)) {
+        if (heading.dataset.collapsed === "true") delete heading.dataset.collapsed;
+        else heading.dataset.collapsed = "true";
+        updateFoldVisibility();
+      }
+      return;
+    }
+    if ((event.ctrlKey || event.metaKey) && navigateFromClick(event, target)) return;
+    const anchor = target.closest<HTMLAnchorElement>("a[href]");
+    if (anchor) handleAnchorClick(event, anchor);
+    else navigateFromClick(event, target);
   }
 </script>
 
@@ -507,13 +549,18 @@
       <Maximize2 size={14} aria-hidden="true" />
       <span>Volle Breite</span>
     </button>
+    {#if chunkedMode && renderedChunks.length < totalChunks}
+      <span class="render-progress" role="status" aria-live="polite">
+        Wird gerendert: {renderedChunks.length} / {totalChunks} Abschnitte …
+      </span>
+    {/if}
   </div>
 
   <div class="preview-grid">
     {#if showOutline && headings.length > 0}
       <aside class="outline" aria-label="Dokumentgliederung" bind:this={outlineHost}>
         <div class="outline-title">INHALT</div>
-        {#each headings as heading}
+        {#each headings as heading (heading.id)}
           <button
             class:active={activeHeadingId === heading.id}
             aria-current={activeHeadingId === heading.id ? "location" : undefined}
@@ -522,7 +569,7 @@
             title={heading.text}
             onclick={() => {
               activeHeadingId = heading.id;
-              void openHeading(heading.id);
+              void openHeading(heading.id, heading.chunkIndex);
             }}
           >
             <ChevronDown size={11} aria-hidden="true" />
@@ -540,7 +587,15 @@
         </div>
       {:else if content.trim()}
         <!-- The unified pipeline parses raw HTML and sanitizes the HAST (rehype-sanitize) before this point. -->
-        <article class:light={theme === "light"} class="markdown-body" bind:this={article}>{@html rendered}</article>
+        <article class:light={theme === "light"} class="markdown-body" bind:this={article}>
+          {#if chunkedMode}
+            {#each renderedChunks as chunk (chunk.index)}
+              <div class="md-chunk" data-chunk-index={chunk.index}>{@html chunk.html}</div>
+            {/each}
+          {:else}
+            {@html rendered}
+          {/if}
+        </article>
       {:else}
         <div class="empty-preview">
           <strong>Leeres Markdown-Dokument</strong>
@@ -591,6 +646,14 @@
   .preview-toolbar button.active {
     color: #e1e4eb;
     background: #242833;
+  }
+
+  .render-progress {
+    margin-left: auto;
+    padding: 0 8px;
+    color: #8f99ad;
+    font-size: 10px;
+    white-space: nowrap;
   }
 
   .separator {
@@ -741,6 +804,10 @@
     color: #253686;
     background: #e3e8fb;
     box-shadow: inset 2px 0 0 #5369d8;
+  }
+
+  .light .render-progress {
+    color: #636b7a;
   }
 
   .light .separator {

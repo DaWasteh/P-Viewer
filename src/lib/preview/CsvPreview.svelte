@@ -39,16 +39,29 @@
     }),
   );
 
+  let hasRenderedOnce = false;
+  let lastCsvKey = "";
+
+  function applyCsv(source: string, choice: CsvDelimiterChoice, name: string): void {
+    table = source.trim() ? parseCsv(source, choice, name) : null;
+    if (table && sortColumn !== null && sortColumn >= table.columnCount) {
+      sortColumn = null;
+    }
+  }
+
   $effect(() => {
     const source = content;
     const name = fileName;
     const choice = delimiterChoice;
-    const timer = window.setTimeout(() => {
-      table = source.trim() ? parseCsv(source, choice, name) : null;
-      if (table && sortColumn !== null && sortColumn >= table.columnCount) {
-        sortColumn = null;
-      }
-    }, 100);
+    const key = `${name}:${choice}`;
+    const immediate = !hasRenderedOnce || key !== lastCsvKey;
+    hasRenderedOnce = true;
+    lastCsvKey = key;
+    if (immediate) {
+      applyCsv(source, choice, name);
+      return;
+    }
+    const timer = window.setTimeout(() => applyCsv(source, choice, name), 100);
     return () => window.clearTimeout(timer);
   });
 

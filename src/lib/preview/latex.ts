@@ -685,21 +685,25 @@ const SPECIAL_CHARACTERS: Record<string, string> = {
   "}": "}",
 };
 
-export const MAX_LATEX_NESTING = 128;
+const MAX_LATEX_NESTING = 128;
+
+const MAX_LIVE_LINES = 10_000;
 
 export function renderLatexLive(source: string): LatexLiveRenderResult {
   // Reject pathological groups before recursive inline parsing or macro extraction.
   let depth = 0;
   let lines = 1;
-  for (let i = 0; i < Math.min(source.length, MAX_LIVE_SOURCE_LENGTH); i += 1) {
+  let cutIndex = Math.min(source.length, MAX_LIVE_SOURCE_LENGTH);
+  let truncatedByLines = false;
+  for (let i = 0; i < cutIndex; i += 1) {
     const c = source[i];
     if (c === "\\") { i += 1; continue; }
     if (c === "{") { if (++depth > MAX_LATEX_NESTING) throw new Error("LaTeX-Livevorschau: zu tiefe Verschachtelung (maximal 128 Ebenen)."); }
     else if (c === "}") depth = Math.max(0, depth - 1);
-    if (c === "\n" && ++lines > 10_000) throw new Error("LaTeX-Livevorschau auf 10.000 Zeilen begrenzt.");
+    if (c === "\n" && ++lines > MAX_LIVE_LINES) { cutIndex = i; truncatedByLines = true; break; }
   }
-  const truncated = source.length > MAX_LIVE_SOURCE_LENGTH;
-  const input = normalizeSource(source.slice(0, MAX_LIVE_SOURCE_LENGTH));
+  const truncated = truncatedByLines || source.length > MAX_LIVE_SOURCE_LENGTH;
+  const input = normalizeSource(source.slice(0, cutIndex));
   const context: RenderContext = {
     tokens: [],
     warnings: new Set<string>(),
@@ -1332,7 +1336,25 @@ interface ListFrame {
   openIndex: number;
 }
 
-function renderLines(source: string, context: RenderContext, metadata: DocumentMetadata): string {
+interface LineBuilder {
+  output: string[];
+  lists: ListFrame[];
+  wrappers: string[];
+  paragraph: string[];
+  currentList: () => ListFrame | null;
+  flushParagraph: () => void;
+  flushItemText: () => void;
+  closeItem: () => void;
+  openItem: (list: ListFrame, html: string) => void;
+  openList: (tag: ListFrame["tag"], className?: string) => void;
+  closeList: () => void;
+  closeAllLists: () => void;
+  pushText: (text: string) => void;
+  pushBlock: (html: string) => void;
+  closeWrapper: () => void;
+}
+
+function createLineBuilder(context: RenderContext): LineBuilder {
   const output: string[] = [];
   const lists: ListFrame[] = [];
   const wrappers: string[] = [];
@@ -1346,12 +1368,8 @@ function renderLines(source: string, context: RenderContext, metadata: DocumentM
     if (html.trim()) output.push(`<p>${html}</p>`);
   };
   const appendToItem = (list: ListFrame, html: string) => {
-    // Keep simple items on one line: <li>Text</li>. Nested blocks start new lines.
-    if (list.itemOpen && output.length - 1 === list.openIndex) {
-      output[list.openIndex] += html;
-    } else {
-      output.push(html);
-    }
+    if (list.itemOpen && output.length - 1 === list.openIndex) output[list.openIndex] += html;
+    else output.push(html);
   };
   const flushItemText = () => {
     const list = currentList();
@@ -1377,13 +1395,7 @@ function renderLines(source: string, context: RenderContext, metadata: DocumentM
   const openList = (tag: ListFrame["tag"], className?: string) => {
     flushParagraph();
     flushItemText();
-    lists.push({
-      tag,
-      itemOpen: false,
-      itemTag: tag === "dl" ? "dd" : "li",
-      buffer: [],
-      openIndex: -1,
-    });
+    lists.push({ tag, itemOpen: false, itemTag: tag === "dl" ? "dd" : "li", buffer: [], openIndex: -1 });
     output.push(className ? `<${tag} class="${className}">` : `<${tag}>`);
   };
   const closeList = () => {
@@ -1393,285 +1405,243 @@ function renderLines(source: string, context: RenderContext, metadata: DocumentM
     output.push(`</${list.tag}>`);
     lists.pop();
   };
-  const closeAllLists = () => {
-    while (lists.length > 0) closeList();
-  };
+  const closeAllLists = () => { while (lists.length > 0) closeList(); };
   const pushText = (text: string) => {
     const list = currentList();
     if (list) {
-      if (!list.itemOpen) {
-        // Text before the first \item is rendered as a lead-in.
-        openItem(list, `<${list.itemTag} class="latex-list-lead">`);
-      }
+      if (!list.itemOpen) openItem(list, `<${list.itemTag} class="latex-list-lead">`);
       list.buffer.push(text);
     } else {
       paragraph.push(text);
     }
   };
   const pushBlock = (html: string) => {
-    if (currentList()) {
-      pushText("");
-      flushItemText();
-      output.push(html);
-    } else {
-      flushParagraph();
-      output.push(html);
-    }
+    if (currentList()) { pushText(""); flushItemText(); output.push(html); }
+    else { flushParagraph(); output.push(html); }
   };
+  const closeWrapper = () => {
+    flushParagraph();
+    closeAllLists();
+    const closing = wrappers.pop();
+    if (closing) output.push(closing);
+  };
+
+  return {
+    output, lists, wrappers, paragraph,
+    currentList, flushParagraph, flushItemText, closeItem, openItem,
+    openList, closeList, closeAllLists, pushText, pushBlock, closeWrapper,
+  };
+}
+
+const FRAME_BLOCK_ENVS = new Set(["frame", "block", "alertblock", "exampleblock"]);
+const TEXT_CONTAINER_ENVS = new Set(["quote", "quotation", "abstract", "center", "flushleft", "flushright", "verse"]);
+const LIST_ENV_TAGS: Record<string, ListFrame["tag"]> = { itemize: "ul", enumerate: "ol", description: "dl" };
+const BIB_LABEL_KEYS: Record<string, string> = {
+  listoffigures: "listOfFigures",
+  listoftables: "listOfTables",
+  printindex: "index",
+};
+
+function handleSimpleDirective(line: string, builder: LineBuilder, context: RenderContext, metadata: DocumentMetadata): boolean {
+  if (/^\\par\b/.test(line)) { builder.flushParagraph(); return true; }
+  if (/^\\maketitle\b/.test(line)) {
+    builder.flushParagraph();
+    builder.closeAllLists();
+    builder.output.push(renderTitle(metadata, context));
+    return true;
+  }
+  if (/^\\tableofcontents\b/.test(line)) {
+    builder.flushParagraph();
+    builder.closeAllLists();
+    builder.output.push(TOC_PLACEHOLDER);
+    return true;
+  }
+  if (/^\\appendix\b/.test(line)) {
+    builder.flushParagraph();
+    builder.closeAllLists();
+    context.appendix = true;
+    context.counters.chapter = 0;
+    context.counters.section = 0;
+    context.counters.subsection = 0;
+    context.counters.subsubsection = 0;
+    return true;
+  }
+  if (/^\\(?:newpage|clearpage|cleardoublepage)\b/.test(line)) {
+    builder.flushParagraph();
+    builder.closeAllLists();
+    builder.output.push('<hr class="latex-pagebreak">');
+    return true;
+  }
+  return false;
+}
+
+function handleLineCommand(line: string, builder: LineBuilder, context: RenderContext, metadata: DocumentMetadata): boolean {
+  if (handleSimpleDirective(line, builder, context, metadata)) return true;
+
+  const bibliography = line.match(/^\\(bibliography|printbibliography|listoffigures|listoftables|printindex)\b/);
+  if (bibliography) {
+    builder.flushParagraph();
+    builder.closeAllLists();
+    const title = label(context, BIB_LABEL_KEYS[bibliography[1]] ?? "bibliography");
+    builder.output.push(`<p class="latex-note"><strong>${title}</strong> ${label(context, "pdfOnly")}.</p>`);
+    return true;
+  }
+  const included = parseSingleArgumentCommand(line, "input") ?? parseSingleArgumentCommand(line, "include");
+  if (included) {
+    builder.flushParagraph();
+    builder.closeAllLists();
+    builder.output.push(`<p class="latex-note"><strong>${label(context, "included")}:</strong> <code>${escapeHtml(included.value)}</code></p>`);
+    return true;
+  }
+  const heading = parseHeading(line);
+  if (heading) {
+    builder.flushParagraph();
+    builder.closeAllLists();
+    builder.output.push(renderHeading(heading, context));
+    if (heading.rest.trim()) builder.pushText(heading.rest.trim());
+    return true;
+  }
+  const frameTitle = parseSingleArgumentCommand(line, "frametitle");
+  if (frameTitle) {
+    builder.flushParagraph();
+    builder.closeAllLists();
+    builder.output.push(`<h3 class="latex-frametitle">${renderInline(frameTitle.value, context)}</h3>`);
+    return true;
+  }
+  const caption = parseSingleArgumentCommand(line, "caption");
+  if (caption) {
+    builder.flushParagraph();
+    builder.output.push(`<p class="latex-caption">${renderInline(caption.value, context)}</p>`);
+    return true;
+  }
+  return false;
+}
+
+function openTheoremEnvironment(name: string, rest: string, builder: LineBuilder, context: RenderContext): void {
+  builder.flushParagraph();
+  builder.closeAllLists();
+  const optional = rest.match(/^\s*\[/) ? readOptionalArgument(rest, rest.indexOf("[")) : null;
+  if (name === "proof") {
+    const proofLabel = optional ? renderInline(optional.value, context) : label(context, "proof");
+    builder.output.push(`<div class="latex-proof"><em class="latex-theorem-title">${proofLabel}.</em> `);
+    builder.wrappers.push('<span class="latex-qed">∎</span></div>');
+  } else {
+    const title = optional ? ` (${renderInline(optional.value, context)})` : "";
+    builder.output.push(`<div class="latex-theorem latex-theorem-${name}"><strong class="latex-theorem-title">${label(context, name)}${title}.</strong> `);
+    builder.wrappers.push("</div>");
+  }
+  const trailing = optional ? rest.slice(optional.end).trim() : rest.trim();
+  if (trailing) builder.pushText(trailing);
+}
+
+function handleEnvironmentLine(opening: boolean, name: string, rest: string, builder: LineBuilder, context: RenderContext): void {
+  if (name in LIST_ENV_TAGS) {
+    if (opening) builder.openList(LIST_ENV_TAGS[name]);
+    else builder.closeList();
+    return;
+  }
+  if (name === "thebibliography") {
+    builder.flushParagraph();
+    builder.closeAllLists();
+    if (opening) {
+      builder.output.push(`<h2 class="latex-bibliography-title">${label(context, "references")}</h2>`);
+      builder.openList("ol", "latex-bibliography");
+    } else {
+      builder.closeList();
+    }
+    return;
+  }
+  if (FRAME_BLOCK_ENVS.has(name)) {
+    if (!opening) { builder.closeWrapper(); return; }
+    builder.flushParagraph();
+    builder.closeAllLists();
+    const titleArg = readNextBracedArgument(rest, 0);
+    const title = titleArg ? renderInline(titleArg.value, context) : "";
+    if (name === "frame") {
+      builder.output.push(`<section class="latex-frame">${title ? `<h3 class="latex-frametitle">${title}</h3>` : ""}`);
+      builder.wrappers.push("</section>");
+    } else {
+      builder.output.push(`<div class="latex-block latex-${name}">${title ? `<strong class="latex-block-title">${title}</strong>` : ""}`);
+      builder.wrappers.push("</div>");
+    }
+    return;
+  }
+  if (THEOREM_ENVIRONMENTS.has(name) || name === "proof") {
+    if (opening) openTheoremEnvironment(name, rest, builder, context);
+    else builder.closeWrapper();
+    return;
+  }
+  if (TEXT_CONTAINER_ENVS.has(name)) {
+    if (!opening) { builder.closeWrapper(); return; }
+    builder.flushParagraph();
+    builder.closeAllLists();
+    const tag = name === "abstract" ? "section" : name === "quote" || name === "quotation" || name === "verse" ? "blockquote" : "div";
+    builder.output.push(`<${tag} class="latex-${name}">${name === "abstract" ? `<h2 class="latex-abstract-title">${label(context, "abstract")}</h2>` : ""}`);
+    builder.wrappers.push(`</${tag}>`);
+    return;
+  }
+  if (!IGNORED_ENVIRONMENTS.has(name)) {
+    context.warnings.add(`Umgebung „${name}“ wird in der Live-Vorschau vereinfacht.`);
+  }
+  if (rest.trim() && !/^\s*[[{]/.test(rest)) builder.pushText(rest.trim());
+}
+
+function handleListItem(kind: string, remainder: string, list: ListFrame, builder: LineBuilder, context: RenderContext): void {
+  builder.closeItem();
+  let rest = remainder;
+  let labelText: string | null = null;
+  const optional = rest.match(/^\s*\[/) ? readOptionalArgument(rest, rest.indexOf("[")) : null;
+  if (optional) {
+    labelText = optional.value;
+    rest = rest.slice(optional.end);
+  }
+  if (kind === "bibitem") {
+    const key = readNextBracedArgument(rest, 0);
+    if (key) rest = rest.slice(key.end);
+    builder.openItem(list, labelText ? `<li class="latex-labeled"><span class="latex-item-label">[${renderInline(labelText, context)}]</span> ` : "<li>");
+  } else if (list.tag === "dl") {
+    builder.openItem(list, `<dt>${labelText ? renderInline(labelText, context) : ""}</dt><dd>`);
+  } else if (labelText) {
+    builder.openItem(list, `<li class="latex-labeled"><span class="latex-item-label">${renderInline(labelText, context)}</span> `);
+  } else {
+    builder.openItem(list, "<li>");
+  }
+  list.buffer = rest.trim() ? [rest.trim()] : [];
+}
+
+function renderLines(source: string, context: RenderContext, metadata: DocumentMetadata): string {
+  const builder = createLineBuilder(context);
 
   for (const rawLine of source.split("\n")) {
     const line = rawLine.trim();
     const blockToken = exactToken(line, context.tokens);
-    if (blockToken?.block) {
-      pushBlock(blockToken.html);
-      continue;
-    }
-
+    if (blockToken?.block) { builder.pushBlock(blockToken.html); continue; }
     if (!line) {
-      if (currentList()) {
-        const list = currentList()!;
-        if (list.buffer.length > 0) list.buffer.push("\\newline");
-      } else {
-        flushParagraph();
-      }
+      const list = builder.currentList();
+      if (list) { if (list.buffer.length > 0) list.buffer.push("\\newline"); }
+      else builder.flushParagraph();
       continue;
     }
-
-    if (/^\\par\b/.test(line)) {
-      flushParagraph();
-      continue;
-    }
-
-    if (/^\\maketitle\b/.test(line)) {
-      flushParagraph();
-      closeAllLists();
-      output.push(renderTitle(metadata, context));
-      continue;
-    }
-
-    if (/^\\tableofcontents\b/.test(line)) {
-      flushParagraph();
-      closeAllLists();
-      output.push(TOC_PLACEHOLDER);
-      continue;
-    }
-
-    if (/^\\appendix\b/.test(line)) {
-      flushParagraph();
-      closeAllLists();
-      context.appendix = true;
-      context.counters.chapter = 0;
-      context.counters.section = 0;
-      context.counters.subsection = 0;
-      context.counters.subsubsection = 0;
-      continue;
-    }
-
-    if (/^\\(?:newpage|clearpage|cleardoublepage)\b/.test(line)) {
-      flushParagraph();
-      closeAllLists();
-      output.push('<hr class="latex-pagebreak">');
-      continue;
-    }
-
-    const bibliography = line.match(/^\\(bibliography|printbibliography|listoffigures|listoftables|printindex)\b/);
-    if (bibliography) {
-      flushParagraph();
-      closeAllLists();
-      const kind = bibliography[1];
-      const title =
-        kind === "listoffigures"
-          ? label(context, "listOfFigures")
-          : kind === "listoftables"
-            ? label(context, "listOfTables")
-            : kind === "printindex"
-              ? label(context, "index")
-              : label(context, "bibliography");
-      output.push(
-        `<p class="latex-note"><strong>${title}</strong> ${label(context, "pdfOnly")}.</p>`,
-      );
-      continue;
-    }
-
-    const included = parseSingleArgumentCommand(line, "input") ?? parseSingleArgumentCommand(line, "include");
-    if (included) {
-      flushParagraph();
-      closeAllLists();
-      output.push(
-        `<p class="latex-note"><strong>${label(context, "included")}:</strong> <code>${escapeHtml(included.value)}</code></p>`,
-      );
-      continue;
-    }
-
-    const heading = parseHeading(line);
-    if (heading) {
-      flushParagraph();
-      closeAllLists();
-      output.push(renderHeading(heading, context));
-      if (heading.rest.trim()) pushText(heading.rest.trim());
-      continue;
-    }
-
-    const frameTitle = parseSingleArgumentCommand(line, "frametitle");
-    if (frameTitle) {
-      flushParagraph();
-      closeAllLists();
-      output.push(`<h3 class="latex-frametitle">${renderInline(frameTitle.value, context)}</h3>`);
-      continue;
-    }
+    if (handleLineCommand(line, builder, context, metadata)) continue;
 
     const environment = line.match(/^\\(begin|end)\s*\{([^}]+)\}/);
     if (environment) {
-      const opening = environment[1] === "begin";
-      const name = environment[2].replace(/\*$/, "");
-      const rest = line.slice(environment[0].length);
-
-      if (name === "itemize" || name === "enumerate" || name === "description") {
-        if (opening) {
-          openList(name === "itemize" ? "ul" : name === "enumerate" ? "ol" : "dl");
-        } else {
-          closeList();
-        }
-        continue;
-      }
-      if (name === "thebibliography") {
-        flushParagraph();
-        closeAllLists();
-        if (opening) {
-          output.push(`<h2 class="latex-bibliography-title">${label(context, "references")}</h2>`);
-          openList("ol", "latex-bibliography");
-        } else {
-          closeList();
-        }
-        continue;
-      }
-      if (opening && (name === "frame" || name === "block" || name === "alertblock" || name === "exampleblock")) {
-        flushParagraph();
-        closeAllLists();
-        const titleArgument = readNextBracedArgument(rest, 0);
-        const title = titleArgument ? renderInline(titleArgument.value, context) : "";
-        if (name === "frame") {
-          output.push(
-            `<section class="latex-frame">${title ? `<h3 class="latex-frametitle">${title}</h3>` : ""}`,
-          );
-          wrappers.push("</section>");
-        } else {
-          output.push(
-            `<div class="latex-block latex-${name}">${title ? `<strong class="latex-block-title">${title}</strong>` : ""}`,
-          );
-          wrappers.push("</div>");
-        }
-        continue;
-      }
-      if (!opening && (name === "frame" || name === "block" || name === "alertblock" || name === "exampleblock")) {
-        flushParagraph();
-        closeAllLists();
-        const closing = wrappers.pop();
-        if (closing) output.push(closing);
-        continue;
-      }
-      if (THEOREM_ENVIRONMENTS.has(name) || name === "proof") {
-        flushParagraph();
-        closeAllLists();
-        if (opening) {
-          const optional = rest.match(/^\s*\[/) ? readOptionalArgument(rest, rest.indexOf("[")) : null;
-          const title = optional ? ` (${renderInline(optional.value, context)})` : "";
-          if (name === "proof") {
-            output.push(
-              `<div class="latex-proof"><em class="latex-theorem-title">${optional ? renderInline(optional.value, context) : label(context, "proof")}.</em> `,
-            );
-            wrappers.push('<span class="latex-qed">∎</span></div>');
-          } else {
-            output.push(
-              `<div class="latex-theorem latex-theorem-${name}"><strong class="latex-theorem-title">${label(context, name)}${title}.</strong> `,
-            );
-            wrappers.push("</div>");
-          }
-          if (optional && optional.end < rest.length && rest.slice(optional.end).trim()) {
-            pushText(rest.slice(optional.end).trim());
-          } else if (!optional && rest.trim()) {
-            pushText(rest.trim());
-          }
-        } else {
-          const closing = wrappers.pop();
-          if (closing) output.push(closing);
-        }
-        continue;
-      }
-      if (["quote", "quotation", "abstract", "center", "flushleft", "flushright", "verse"].includes(name)) {
-        flushParagraph();
-        closeAllLists();
-        if (opening) {
-          const tag = name === "abstract" ? "section" : name === "quote" || name === "quotation" || name === "verse" ? "blockquote" : "div";
-          output.push(
-            `<${tag} class="latex-${name}">${name === "abstract" ? `<h2 class="latex-abstract-title">${label(context, "abstract")}</h2>` : ""}`,
-          );
-          wrappers.push(`</${tag}>`);
-        } else {
-          const closing = wrappers.pop();
-          if (closing) output.push(closing);
-        }
-        continue;
-      }
-      if (!IGNORED_ENVIRONMENTS.has(name)) {
-        context.warnings.add(`Umgebung „${name}“ wird in der Live-Vorschau vereinfacht.`);
-      }
-      if (rest.trim() && !/^\s*[[{]/.test(rest)) pushText(rest.trim());
+      handleEnvironmentLine(environment[1] === "begin", environment[2].replace(/\*$/, ""), line.slice(environment[0].length), builder, context);
       continue;
     }
-
     const item = line.match(/^\\(item|bibitem)\b/);
-    if (item && currentList()) {
-      const list = currentList()!;
-      closeItem();
-      let remainder = line.slice(item[0].length);
-      let labelText: string | null = null;
-      const optional = remainder.match(/^\s*\[/) ? readOptionalArgument(remainder, remainder.indexOf("[")) : null;
-      if (optional) {
-        labelText = optional.value;
-        remainder = remainder.slice(optional.end);
-      }
-      if (item[1] === "bibitem") {
-        const key = readNextBracedArgument(remainder, 0);
-        if (key) remainder = remainder.slice(key.end);
-        openItem(
-          list,
-          labelText
-            ? `<li class="latex-labeled"><span class="latex-item-label">[${renderInline(labelText, context)}]</span> `
-            : "<li>",
-        );
-      } else if (list.tag === "dl") {
-        openItem(list, `<dt>${labelText ? renderInline(labelText, context) : ""}</dt><dd>`);
-      } else if (labelText) {
-        openItem(
-          list,
-          `<li class="latex-labeled"><span class="latex-item-label">${renderInline(labelText, context)}</span> `,
-        );
-      } else {
-        openItem(list, "<li>");
-      }
-      list.buffer = remainder.trim() ? [remainder.trim()] : [];
+    const list = builder.currentList();
+    if (item && list) {
+      handleListItem(item[1], line.slice(item[0].length), list, builder, context);
       continue;
     }
-
-    const caption = parseSingleArgumentCommand(line, "caption");
-    if (caption) {
-      flushParagraph();
-      output.push(`<p class="latex-caption">${renderInline(caption.value, context)}</p>`);
-      continue;
-    }
-
-    pushText(line);
+    builder.pushText(line);
   }
 
-  flushParagraph();
-  closeAllLists();
-  while (wrappers.length > 0) output.push(wrappers.pop()!);
-
-  if (output.length === 0) {
-    return '<div class="latex-empty">Leeres LaTeX-Dokument</div>';
-  }
-  return output.join("\n");
+  builder.flushParagraph();
+  builder.closeAllLists();
+  while (builder.wrappers.length > 0) builder.output.push(builder.wrappers.pop()!);
+  return builder.output.length === 0 ? '<div class="latex-empty">Leeres LaTeX-Dokument</div>' : builder.output.join("\n");
 }
 
 function renderTitle(metadata: DocumentMetadata, context: RenderContext): string {
@@ -1825,290 +1795,198 @@ function parseSingleArgumentCommand(line: string, command: string): CommandArgum
   return readNextBracedArgument(line, marker.length);
 }
 
+interface InlineStep {
+  html: string;
+  next: number;
+}
+
+const LOGO_COMMANDS = new Set(["LaTeX", "TeX", "LaTeXe", "BibTeX", "XeLaTeX", "LuaLaTeX"]);
+const SI_COMMANDS = new Set(["SI", "qty", "si", "unit", "num", "ang"]);
+const BOX_COMMANDS = new Set(["parbox", "makebox", "framebox", "raisebox", "scalebox", "rotatebox", "resizebox", "texorpdfstring", "adjustbox", "only", "uncover", "visible", "onslide", "translate"]);
+const MULTI_ARG_SILENT = new Set(["setlength", "addtolength", "settowidth", "definecolor", "let", "renewcommand", "newcommand", "providecommand", "DeclareMathOperator", "newtheorem", "sbox", "savebox"]);
+const REF_COMMANDS = new Set(["ref", "pageref", "eqref", "autoref", "cref", "Cref", "nameref", "vref"]);
+const CITE_COMMANDS = new Set(["parencite", "textcite", "footcite", "autocite", "citep", "citet", "citeauthor", "citeyear", "citealp", "citealt"]);
+const GLOSSARY_COMMANDS = new Set(["gls", "Gls", "glspl", "acrshort", "acrlong", "acrfull", "ac"]);
+const INLINE_LIGATURES: ReadonlyArray<readonly [string, string]> = [
+  ["---", "—"], ["--", "–"], ["``", "“"], ["''", "”"], ["!`", "¡"], ["?`", "¿"],
+];
+const SINGLE_CHAR_PUNCT: Record<string, string> = { "~": "&nbsp;", "`": "‘", "'": "’" };
+
+function renderAccentCommand(command: string, source: string, cursor: number): InlineStep | null {
+  const braced = readNextBracedArgument(source, cursor);
+  if (braced) return { html: applyAccent(command, braced.value), next: braced.end };
+  const target = source.slice(cursor).match(/^\s*(\\[ij]\b|[A-Za-z])/);
+  if (!target) return null;
+  const base = target[1] === "\\i" ? "ı" : target[1] === "\\j" ? "ȷ" : target[1];
+  return { html: applyAccent(command, base), next: cursor + target[0].length };
+}
+
+function renderSiCommand(command: string, source: string, cursor: number): InlineStep | null {
+  const first = readNextBracedArgument(source, cursor);
+  if (!first) return null;
+  if (command === "num") return { html: escapeHtml(first.value.replace(/\s+/g, "")), next: first.end };
+  if (command === "ang") return { html: `${escapeHtml(first.value)}°`, next: first.end };
+  if (command === "si" || command === "unit") return { html: renderUnit(first.value), next: first.end };
+  const unit = readNextBracedArgument(source, first.end);
+  return unit ? { html: `${escapeHtml(first.value.replace(/\s+/g, ""))}\u2009${renderUnit(unit.value)}`, next: unit.end } : null;
+}
+
+function renderColorCommand(command: string, source: string, cursor: number, context: RenderContext): InlineStep | null {
+  let colorArgument = readNextBracedArgument(source, cursor);
+  if (command === "fcolorbox" && colorArgument) colorArgument = readNextBracedArgument(source, colorArgument.end);
+  const content = colorArgument ? readNextBracedArgument(source, colorArgument.end) : null;
+  if (!colorArgument || !content) return null;
+  const color = safeColor(colorArgument.value);
+  const rendered = renderInline(content.value, context);
+  const property = command === "textcolor" ? "color" : "background-color";
+  const html = color ? `<span class="latex-${command}" style="${property}: ${color}">${rendered}</span>` : rendered;
+  return { html, next: content.end };
+}
+
+function renderBoxCommand(command: string, source: string, cursor: number, context: RenderContext): InlineStep | null {
+  const argumentCount = command === "resizebox" ? 3 : 2;
+  let last: CommandArgument | null = null;
+  let position = cursor;
+  let collected = 0;
+  while (collected < argumentCount) {
+    const argument = readNextBracedArgument(source, position);
+    if (!argument) break;
+    last = argument;
+    position = argument.end;
+    collected += 1;
+  }
+  if (!last) return null;
+  const keep = command === "texorpdfstring" && collected === 2 ? readNextBracedArgument(source, cursor) : last;
+  return { html: renderInline((keep ?? last).value, context), next: position };
+}
+
+function renderSpecialInlineCommand(command: string, rawName: string, source: string, cursor: number, context: RenderContext): InlineStep | null {
+  if (command === "verb") {
+    const delimiter = source[cursor];
+    const end = delimiter ? source.indexOf(delimiter, cursor + 1) : -1;
+    if (end > cursor) return { html: `<code>${escapeHtml(source.slice(cursor + 1, end))}</code>`, next: end + 1 };
+  }
+  if (command in ACCENT_MARKS) return renderAccentCommand(command, source, cursor);
+  if (LOGO_COMMANDS.has(command)) {
+    const emptyGroup = readNextBracedArgument(source, cursor);
+    return { html: SPECIAL_CHARACTERS[command], next: emptyGroup?.value === "" ? emptyGroup.end : cursor };
+  }
+  if (command === "href" || command === "hyperref") {
+    const destination = readNextBracedArgument(source, cursor);
+    const labelArg = destination ? readNextBracedArgument(source, destination.end) : null;
+    if (destination && labelArg) {
+      return { html: `<span class="latex-link" title="${escapeAttribute(destination.value)}">${renderInline(labelArg.value, context)}</span>`, next: labelArg.end };
+    }
+  }
+  if (command === "footnote") {
+    const note = readNextBracedArgument(source, cursor);
+    if (note) {
+      const number = context.footnotes.push(renderInline(note.value, context));
+      return { html: `<sup class="latex-footnote" title="${label(context, "footnoteTitle")} ${number}">${number}</sup>`, next: note.end };
+    }
+  }
+  if (command === "enquote") {
+    const quoted = readNextBracedArgument(source, cursor);
+    if (quoted) {
+      const single = rawName.endsWith("*");
+      return {
+        html: `${label(context, single ? "singleQuoteOpen" : "quoteOpen")}${renderInline(quoted.value, context)}${label(context, single ? "singleQuoteClose" : "quoteClose")}`,
+        next: quoted.end,
+      };
+    }
+  }
+  if (SI_COMMANDS.has(command)) return renderSiCommand(command, source, cursor);
+  if (command === "textcolor" || command === "colorbox" || command === "fcolorbox") return renderColorCommand(command, source, cursor, context);
+  if (BOX_COMMANDS.has(command)) return renderBoxCommand(command, source, cursor, context);
+  return null;
+}
+
+function renderBracedArgument(command: string, argument: CommandArgument, source: string, context: RenderContext): InlineStep {
+  if (SILENT_ARGUMENT_COMMANDS.has(command)) {
+    let next = argument.end;
+    if (MULTI_ARG_SILENT.has(command)) {
+      let extra = readNextBracedArgument(source, next);
+      while (extra) { next = extra.end; extra = readNextBracedArgument(source, next); }
+    }
+    return { html: "", next };
+  }
+  const content = renderInline(argument.value, context);
+  const wrapper = TEXT_WRAPPERS[command] ?? DECLARATION_WRAPPERS[command];
+  if (wrapper) return { html: `${wrapper[0]}${content}${wrapper[1]}`, next: argument.end };
+  if (REF_COMMANDS.has(command) || /^[Cc]ite/.test(command) || CITE_COMMANDS.has(command)) {
+    return { html: `<span class="latex-reference">[${content}]</span>`, next: argument.end };
+  }
+  if (command === "url") return { html: `<span class="latex-link">${content}</span>`, next: argument.end };
+  if (command === "includegraphics") return { html: `<span class="latex-image-placeholder">${label(context, "image")}: ${content}</span>`, next: argument.end };
+  if (command === "MakeUppercase" || command === "uppercase") return { html: `<span class="latex-uppercase">${content}</span>`, next: argument.end };
+  if (GLOSSARY_COMMANDS.has(command)) return { html: `<span class="latex-reference">${content}</span>`, next: argument.end };
+  if (command === "todo") return { html: `<mark class="latex-todo">${content}</mark>`, next: argument.end };
+  if (!TRANSPARENT_COMMANDS.has(command)) context.warnings.add(`Befehl „\\${command}“ wird in der Live-Vorschau vereinfacht.`);
+  return { html: content, next: argument.end };
+}
+
+function renderBackslashInline(source: string, index: number, context: RenderContext): InlineStep {
+  const next = source[index + 1] ?? "";
+  if (next === "\\") {
+    let cursor = index + 2 + (source[index + 2] === "*" ? 1 : 0);
+    const spacing = source[cursor] === "[" ? readOptionalArgument(source, cursor) : null;
+    if (spacing) cursor = spacing.end;
+    return { html: "<br>", next: cursor };
+  }
+  if (next === "" || /\s/.test(next)) return { html: " ", next: index + 2 };
+
+  const commandMatch = source.slice(index + 1).match(/^([A-Za-z@]+\*?|[^A-Za-z\s])/);
+  if (!commandMatch) return { html: "\\", next: index + 1 };
+  const command = commandMatch[1].replace(/\*$/, "");
+  let cursor = index + 1 + commandMatch[1].length;
+
+  const special = renderSpecialInlineCommand(command, commandMatch[1], source, cursor, context);
+  if (special) return special;
+
+  const emptyGroup = source.slice(cursor).match(/^\s*\{\s*\}/);
+  const argument = emptyGroup && (command in SPECIAL_CHARACTERS || SILENT_COMMANDS.has(command))
+    ? null
+    : readNextBracedArgument(source, cursor);
+  if (emptyGroup && !argument) cursor += emptyGroup[0].length;
+  if (argument) return renderBracedArgument(command, argument, source, context);
+
+  if (command === "today") {
+    return { html: new Intl.DateTimeFormat(context.language === "en" ? "en-US" : "de-DE", { dateStyle: "long" }).format(new Date()), next: cursor };
+  }
+  if (command in SPECIAL_CHARACTERS) return { html: SPECIAL_CHARACTERS[command], next: cursor };
+  if (!SILENT_COMMANDS.has(command) && !SILENT_ARGUMENT_COMMANDS.has(command) && !DECLARATION_WRAPPERS[command]) {
+    context.warnings.add(`Befehl „\\${command}“ wird in der Live-Vorschau nicht dargestellt.`);
+  }
+  return { html: "", next: cursor };
+}
+
 function renderInline(source: string, context: RenderContext): string {
   let output = "";
   let index = 0;
 
   while (index < source.length) {
     const protectedToken = tokenAt(source, index, context.tokens);
-    if (protectedToken) {
-      output += protectedToken.token.html;
-      index = protectedToken.end;
-      continue;
-    }
+    if (protectedToken) { output += protectedToken.token.html; index = protectedToken.end; continue; }
 
     const char = source[index];
     if (char === "\\") {
-      const next = source[index + 1] ?? "";
-      if (next === "\\") {
-        output += "<br>";
-        index += 2;
-        if (source[index] === "*") index += 1;
-        const spacing = source[index] === "[" ? readOptionalArgument(source, index) : null;
-        if (spacing) index = spacing.end;
-        continue;
-      }
-      if (next === "" || /\s/.test(next)) {
-        output += " ";
-        index += 2;
-        continue;
-      }
-
-      const commandMatch = source.slice(index + 1).match(/^([A-Za-z@]+\*?|[^A-Za-z\s])/);
-      if (!commandMatch) {
-        output += "\\";
-        index += 1;
-        continue;
-      }
-      const command = commandMatch[1].replace(/\*$/, "");
-      let cursor = index + 1 + commandMatch[1].length;
-
-      if (command === "verb") {
-        const delimiter = source[cursor];
-        const end = delimiter ? source.indexOf(delimiter, cursor + 1) : -1;
-        if (end > cursor) {
-          output += `<code>${escapeHtml(source.slice(cursor + 1, end))}</code>`;
-          index = end + 1;
-          continue;
-        }
-      }
-
-      if (command in ACCENT_MARKS) {
-        const braced = readNextBracedArgument(source, cursor);
-        if (braced) {
-          output += applyAccent(command, braced.value);
-          index = braced.end;
-          continue;
-        }
-        const target = source.slice(cursor).match(/^\s*(\\[ij]\b|[A-Za-z])/);
-        if (target) {
-          const base = target[1] === "\\i" ? "ı" : target[1] === "\\j" ? "ȷ" : target[1];
-          output += applyAccent(command, base);
-          index = cursor + target[0].length;
-          continue;
-        }
-      }
-
-      if (["LaTeX", "TeX", "LaTeXe", "BibTeX", "XeLaTeX", "LuaLaTeX"].includes(command)) {
-        const emptyGroup = readNextBracedArgument(source, cursor);
-        output += SPECIAL_CHARACTERS[command];
-        index = emptyGroup?.value === "" ? emptyGroup.end : cursor;
-        continue;
-      }
-
-      if (command === "href" || command === "hyperref") {
-        const destination = readNextBracedArgument(source, cursor);
-        const labelArgument = destination ? readNextBracedArgument(source, destination.end) : null;
-        if (destination && labelArgument) {
-          output += `<span class="latex-link" title="${escapeAttribute(destination.value)}">${renderInline(labelArgument.value, context)}</span>`;
-          index = labelArgument.end;
-          continue;
-        }
-      }
-
-      if (command === "footnote") {
-        const note = readNextBracedArgument(source, cursor);
-        if (note) {
-          const number = context.footnotes.push(renderInline(note.value, context));
-          output += `<sup class="latex-footnote" title="${label(context, "footnoteTitle")} ${number}">${number}</sup>`;
-          index = note.end;
-          continue;
-        }
-      }
-
-      if (command === "enquote") {
-        const quoted = readNextBracedArgument(source, cursor);
-        if (quoted) {
-          const single = commandMatch[1].endsWith("*");
-          output += `${label(context, single ? "singleQuoteOpen" : "quoteOpen")}${renderInline(quoted.value, context)}${label(context, single ? "singleQuoteClose" : "quoteClose")}`;
-          index = quoted.end;
-          continue;
-        }
-      }
-
-      if (["SI", "qty", "si", "unit", "num", "ang"].includes(command)) {
-        const first = readNextBracedArgument(source, cursor);
-        if (first) {
-          if (command === "num") {
-            output += escapeHtml(first.value.replace(/\s+/g, ""));
-            index = first.end;
-            continue;
-          }
-          if (command === "ang") {
-            output += `${escapeHtml(first.value)}°`;
-            index = first.end;
-            continue;
-          }
-          if (command === "si" || command === "unit") {
-            output += renderUnit(first.value);
-            index = first.end;
-            continue;
-          }
-          const unit = readNextBracedArgument(source, first.end);
-          if (unit) {
-            output += `${escapeHtml(first.value.replace(/\s+/g, ""))}\u2009${renderUnit(unit.value)}`;
-            index = unit.end;
-            continue;
-          }
-        }
-      }
-
-      if (command === "textcolor" || command === "colorbox" || command === "fcolorbox") {
-        let colorArgument = readNextBracedArgument(source, cursor);
-        if (command === "fcolorbox" && colorArgument) {
-          colorArgument = readNextBracedArgument(source, colorArgument.end);
-        }
-        const content = colorArgument ? readNextBracedArgument(source, colorArgument.end) : null;
-        if (colorArgument && content) {
-          const color = safeColor(colorArgument.value);
-          const rendered = renderInline(content.value, context);
-          output += color
-            ? `<span class="latex-${command}" style="${command === "textcolor" ? "color" : "background-color"}: ${color}">${rendered}</span>`
-            : rendered;
-          index = content.end;
-          continue;
-        }
-      }
-
-      if (["parbox", "makebox", "framebox", "raisebox", "scalebox", "rotatebox", "resizebox", "texorpdfstring", "adjustbox", "only", "uncover", "visible", "onslide", "translate"].includes(command)) {
-        const argumentCount = command === "resizebox" ? 3 : command === "texorpdfstring" ? 2 : 2;
-        let last: CommandArgument | null = null;
-        let position = cursor;
-        let collected = 0;
-        while (collected < argumentCount) {
-          const argument = readNextBracedArgument(source, position);
-          if (!argument) break;
-          last = argument;
-          position = argument.end;
-          collected += 1;
-        }
-        if (last) {
-          const keep = command === "texorpdfstring" && collected === 2 ? readNextBracedArgument(source, cursor) : last;
-          output += renderInline((keep ?? last).value, context);
-          index = position;
-          continue;
-        }
-      }
-
-      // Argument-free commands are often terminated by an empty group: \ss{} or \dots{}.
-      const emptyGroup = source.slice(cursor).match(/^\s*\{\s*\}/);
-      const argument = emptyGroup && (command in SPECIAL_CHARACTERS || SILENT_COMMANDS.has(command))
-        ? null
-        : readNextBracedArgument(source, cursor);
-      if (emptyGroup && !argument) cursor += emptyGroup[0].length;
-      if (argument) {
-        if (SILENT_ARGUMENT_COMMANDS.has(command)) {
-          index = argument.end;
-          if (command === "setlength" || command === "addtolength" || command === "settowidth" || command === "definecolor" || command === "let" || command === "renewcommand" || command === "newcommand" || command === "providecommand" || command === "DeclareMathOperator" || command === "newtheorem" || command === "sbox" || command === "savebox") {
-            let extra = readNextBracedArgument(source, index);
-            while (extra) {
-              index = extra.end;
-              extra = readNextBracedArgument(source, index);
-            }
-          }
-          continue;
-        }
-        const content = renderInline(argument.value, context);
-        if (TEXT_WRAPPERS[command]) {
-          output += `${TEXT_WRAPPERS[command][0]}${content}${TEXT_WRAPPERS[command][1]}`;
-        } else if (DECLARATION_WRAPPERS[command]) {
-          output += `${DECLARATION_WRAPPERS[command][0]}${content}${DECLARATION_WRAPPERS[command][1]}`;
-        } else if (["ref", "pageref", "eqref", "autoref", "cref", "Cref", "nameref", "vref"].includes(command)) {
-          output += `<span class="latex-reference">[${content}]</span>`;
-        } else if (/^[Cc]ite/.test(command) || ["parencite", "textcite", "footcite", "autocite", "citep", "citet", "citeauthor", "citeyear", "citealp", "citealt"].includes(command)) {
-          output += `<span class="latex-reference">[${content}]</span>`;
-        } else if (command === "url") {
-          output += `<span class="latex-link">${content}</span>`;
-        } else if (command === "includegraphics") {
-          output += `<span class="latex-image-placeholder">${label(context, "image")}: ${content}</span>`;
-        } else if (command === "MakeUppercase" || command === "uppercase") {
-          output += `<span class="latex-uppercase">${content}</span>`;
-        } else if (command === "gls" || command === "Gls" || command === "glspl" || command === "acrshort" || command === "acrlong" || command === "acrfull" || command === "ac") {
-          output += `<span class="latex-reference">${content}</span>`;
-        } else if (command === "todo") {
-          output += `<mark class="latex-todo">${content}</mark>`;
-        } else {
-          output += content;
-          if (!TRANSPARENT_COMMANDS.has(command)) {
-            context.warnings.add(`Befehl „\\${command}“ wird in der Live-Vorschau vereinfacht.`);
-          }
-        }
-        index = argument.end;
-        continue;
-      }
-
-      if (command === "today") {
-        output += new Intl.DateTimeFormat(context.language === "en" ? "en-US" : "de-DE", {
-          dateStyle: "long",
-        }).format(new Date());
-      } else if (command in SPECIAL_CHARACTERS) {
-        output += SPECIAL_CHARACTERS[command];
-      } else if (!SILENT_COMMANDS.has(command) && !SILENT_ARGUMENT_COMMANDS.has(command) && !DECLARATION_WRAPPERS[command]) {
-        context.warnings.add(`Befehl „\\${command}“ wird in der Live-Vorschau nicht dargestellt.`);
-      }
-      index = cursor;
+      const step = renderBackslashInline(source, index, context);
+      output += step.html;
+      index = step.next;
       continue;
     }
-
     if (char === "{") {
       const end = findClosing(source, index, "{", "}");
-      if (end < 0) {
-        index += 1;
-        continue;
-      }
+      if (end < 0) { index += 1; continue; }
       output += renderGroup(source.slice(index + 1, end), context);
       index = end + 1;
       continue;
     }
-    if (char === "}") {
-      index += 1;
-      continue;
-    }
-    if (char === "~") {
-      output += "&nbsp;";
-      index += 1;
-      continue;
-    }
-    if (source.startsWith("---", index)) {
-      output += "—";
-      index += 3;
-      continue;
-    }
-    if (source.startsWith("--", index)) {
-      output += "–";
-      index += 2;
-      continue;
-    }
-    if (source.startsWith("``", index)) {
-      output += "“";
-      index += 2;
-      continue;
-    }
-    if (source.startsWith("''", index)) {
-      output += "”";
-      index += 2;
-      continue;
-    }
-    if (char === "`") {
-      output += "‘";
-      index += 1;
-      continue;
-    }
-    if (char === "'") {
-      output += "’";
-      index += 1;
-      continue;
-    }
-    if (source.startsWith("!`", index)) {
-      output += "¡";
-      index += 2;
-      continue;
-    }
-    if (source.startsWith("?`", index)) {
-      output += "¿";
-      index += 2;
-      continue;
-    }
+    if (char === "}") { index += 1; continue; }
+
+    const ligature = INLINE_LIGATURES.find(([token]) => source.startsWith(token, index));
+    if (ligature) { output += ligature[1]; index += ligature[0].length; continue; }
+    if (char in SINGLE_CHAR_PUNCT) { output += SINGLE_CHAR_PUNCT[char]; index += 1; continue; }
 
     output += escapeHtml(char);
     index += 1;

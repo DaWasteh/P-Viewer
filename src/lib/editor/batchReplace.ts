@@ -64,7 +64,7 @@ function escapeRegExp(text: string): string {
 }
 
 /** The regular expression of a rule; throws with a readable message for invalid patterns. */
-export function ruleExpression(rule: Pick<ReplaceRule, "search" | "line">, options: ReplaceOptions): RegExp {
+function ruleExpression(rule: Pick<ReplaceRule, "search" | "line">, options: ReplaceOptions): RegExp {
   let source = options.regexp ? rule.search : escapeRegExp(rule.search);
   if (options.wholeWord) source = `(?<![\\p{L}\\p{N}_])(?:${source})(?![\\p{L}\\p{N}_])`;
   try {
@@ -139,7 +139,7 @@ export interface ReplaceHistoryEntry {
   uses: number;
 }
 
-export const MAX_REPLACE_HISTORY = 40;
+const MAX_REPLACE_HISTORY = 40;
 const STORE_FILE = "replace-history.json";
 const STORE_KEY = "entries";
 const LOCAL_STORAGE_KEY = "p-viewer.replace-history";
@@ -266,7 +266,7 @@ return text
   .filter((line) => line && !line.startsWith("!") && !seen.has(line) && seen.add(line))
   .join("\\n");`;
 
-export const SCRIPT_TIMEOUT = 5_000;
+const SCRIPT_TIMEOUT = 5_000;
 const MAX_SCRIPT_RESULT = 64 * 1024 * 1024;
 
 /**

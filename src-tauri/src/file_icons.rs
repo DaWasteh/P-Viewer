@@ -255,19 +255,24 @@ mod registry_windows {
 
 /// Background check at start-up: re-applies the app icon mode after an update
 /// reinstalled file type icons, and repairs icon-less `*_auto_file` classes.
+/// Deferred briefly so registry enumeration never contends with window reveal
+/// or initial document I/O.
 pub(crate) fn startup_maintenance<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     #[cfg(target_os = "windows")]
     {
+        use std::time::Duration;
         use tauri::Manager;
-        let settings = app
+        let settings_path = app
             .path()
             .app_data_dir()
             .ok()
-            .and_then(|dir| std::fs::read_to_string(dir.join("settings.json")).ok());
+            .map(|dir| dir.join("settings.json"));
         std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(3));
             let Ok(executable) = std::env::current_exe() else {
                 return;
             };
+            let settings = settings_path.and_then(|path| std::fs::read_to_string(path).ok());
             let mode = settings
                 .as_deref()
                 .map_or(IconMode::FileType, icon_mode_from_settings);

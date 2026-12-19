@@ -50,8 +50,8 @@ export interface DocumentTab {
   notice?: TabNotice;
 }
 
-export const MIN_SPLIT_RATIO = 0.2;
-export const MAX_SPLIT_RATIO = 0.8;
+const MIN_SPLIT_RATIO = 0.2;
+const MAX_SPLIT_RATIO = 0.8;
 
 export function clampSplitRatio(value: unknown): number {
   if (typeof value !== "number" || !Number.isFinite(value)) return 0.5;
@@ -63,7 +63,7 @@ export function newRecoveryId(): string {
   return random ?? `r-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
 }
 
-export function isRecoveryId(value: unknown): value is string {
+function isRecoveryId(value: unknown): value is string {
   return typeof value === "string" && /^[A-Za-z0-9-]{1,64}$/.test(value);
 }
 
@@ -143,13 +143,22 @@ function groupRange<T extends { pinned?: boolean }>(tabs: readonly T[], pinned: 
  * Pinned and regular tabs keep separate areas: the index is clamped into the
  * moved tab's own group.
  */
-export function reorderTabs<T extends { id: string; pinned?: boolean }>(tabs: T[], id: string, index: number): boolean {
+function locateInGroup<T extends { id: string; pinned?: boolean }>(
+  tabs: readonly T[],
+  id: string,
+): { from: number; start: number; end: number } | null {
   const from = tabs.findIndex((tab) => tab.id === id);
-  if (from < 0) return false;
+  if (from < 0) return null;
   const [start, end] = groupRange(tabs, Boolean(tabs[from].pinned));
-  const target = Math.max(start, Math.min(index, end - 1, tabs.length - 1));
-  if (target === from) return false;
-  const [moved] = tabs.splice(from, 1);
+  return { from, start, end };
+}
+
+export function reorderTabs<T extends { id: string; pinned?: boolean }>(tabs: T[], id: string, index: number): boolean {
+  const location = locateInGroup(tabs, id);
+  if (!location) return false;
+  const target = Math.max(location.start, Math.min(index, location.end - 1, tabs.length - 1));
+  if (target === location.from) return false;
+  const [moved] = tabs.splice(location.from, 1);
   tabs.splice(target, 0, moved);
   return true;
 }
@@ -194,9 +203,9 @@ export type TabMove = "left" | "right" | "start" | "end";
 
 /** Moves a tab within its own group; returns false at the group boundary. */
 export function moveTab<T extends { id: string; pinned?: boolean }>(tabs: T[], id: string, move: TabMove): boolean {
-  const from = tabs.findIndex((tab) => tab.id === id);
-  if (from < 0) return false;
-  const [start, end] = groupRange(tabs, Boolean(tabs[from].pinned));
+  const location = locateInGroup(tabs, id);
+  if (!location) return false;
+  const { from, start, end } = location;
   const target = move === "left" ? from - 1 : move === "right" ? from + 1 : move === "start" ? start : end - 1;
   if (target < start || target >= end) return false;
   return reorderTabs(tabs, id, target);
@@ -233,7 +242,7 @@ export function extensionOfName(name: string): string {
 }
 
 /** Folder of a path with its original separators, or "" for untitled documents. */
-export function directoryOf(path: string): string {
+function directoryOf(path: string): string {
   const cut = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
   return cut > 0 ? path.slice(0, cut) : "";
 }
@@ -436,6 +445,17 @@ export function serializeRestoreTransfer(state: TransferState, mode: ViewMode, a
 }
 
 const VIEW_MODES: readonly ViewMode[] = ["edit", "view", "split"];
+const LINE_ENDINGS = new Set(["lf", "crlf", "cr"]);
+const STRING_DOC_FIELDS = ["path", "name", "content", "savedContent", "encoding"] as const;
+
+function isValidTransferDocument(value: unknown): value is OpenDocument {
+  if (!isRecord(value)) return false;
+  if (!STRING_DOC_FIELDS.every((field) => typeof value[field] === "string")) return false;
+  if (typeof value.untitled !== "boolean" || typeof value.metadataDirty !== "boolean") return false;
+  if (!isRecord(value.fileType) || typeof value.fileType.kind !== "string") return false;
+  if (value.binary == null) return true;
+  return isRecord(value.binary) && typeof value.binary.base64 === "string" && typeof value.binary.mime === "string";
+}
 
 /** Parses a transfer produced by `serializeTabTransfer`; anything malformed is rejected. */
 export function parseTabTransfer(raw: string): TabTransfer | null {
@@ -452,61 +472,57 @@ export function parseTabTransfer(raw: string): TabTransfer | null {
     if (!state || typeof state.path !== "string" || typeof state.name !== "string") return null;
     return { version: 1, mode, state, active: value.active === true };
   }
-  if (!isRecord(value.document)) return null;
-  const document = value.document;
-  if (
-    typeof document.path !== "string" ||
-    typeof document.name !== "string" ||
-    typeof document.content !== "string" ||
-    typeof document.savedContent !== "string" ||
-    typeof document.encoding !== "string" ||
-    typeof document.untitled !== "boolean" ||
-    typeof document.metadataDirty !== "boolean" ||
-    !isRecord(document.fileType) ||
-    typeof document.fileType.kind !== "string"
-  ) {
-    return null;
-  }
-  if (document.binary != null) {
-    if (!isRecord(document.binary) || typeof document.binary.base64 !== "string" || typeof document.binary.mime !== "string") {
-      return null;
-    }
-  }
+  if (!isValidTransferDocument(value.document)) return null;
   return {
     version: 1,
-    document: document as unknown as OpenDocument,
+    document: value.document,
     mode,
     ...(state ? { state } : {}),
     active: value.active === true,
   };
 }
 
-/** Validates transferred or stored tab state field by field; bad fields are dropped. */
-export function parseTransferState(value: unknown): TransferState | undefined {
-  if (!isRecord(value) || !isRecoveryId(value.recoveryId)) return undefined;
-  const state: TransferState = { recoveryId: value.recoveryId };
-  if (typeof value.pinned === "boolean") state.pinned = value.pinned;
-  if (typeof value.splitRatio === "number" && Number.isFinite(value.splitRatio)) state.splitRatio = clampSplitRatio(value.splitRatio);
-  if (typeof value.previewSync === "boolean") state.previewSync = value.previewSync;
-  if (typeof value.path === "string" && value.path.length <= 32_768) state.path = value.path;
-  if (typeof value.name === "string" && value.name.length > 0 && value.name.length <= 1_024) state.name = value.name;
-  if (typeof value.untitled === "boolean") state.untitled = value.untitled;
-  if (typeof value.version === "string" && value.version.length <= 256) state.version = value.version;
-  if (typeof value.hasRecovery === "boolean") state.hasRecovery = value.hasRecovery;
-  if (typeof value.encoding === "string" && value.encoding.length <= 64) state.encoding = value.encoding;
-  if (value.lineEnding === "lf" || value.lineEnding === "crlf" || value.lineEnding === "cr") state.lineEnding = value.lineEnding;
-  if (typeof value.hasBom === "boolean") state.hasBom = value.hasBom;
+function boundedString(value: unknown, maxLength: number, minLength = 0): string | undefined {
+  return typeof value === "string" && value.length >= minLength && value.length <= maxLength ? value : undefined;
+}
+
+function parseTransferView(value: Record<string, unknown>, state: TransferState): void {
   if (isRecord(value.selection) && isOffset(value.selection.anchor) && isOffset(value.selection.head)) {
     state.selection = { anchor: value.selection.anchor, head: value.selection.head };
   }
   if (isOffset(value.editorScroll)) state.editorScroll = value.editorScroll;
   if (isOffset(value.previewScroll)) state.previewScroll = value.previewScroll;
-  if (Array.isArray(value.folds)) {
-    const folds = value.folds
-      .filter((fold): fold is [number, number] => Array.isArray(fold) && fold.length === 2 && isOffset(fold[0]) && isOffset(fold[1]) && fold[0] < fold[1])
-      .slice(0, 2_000);
-    if (folds.length > 0) state.folds = folds.map(([from, to]) => [from, to]);
+  if (!Array.isArray(value.folds)) return;
+  const folds = value.folds
+    .filter((fold): fold is [number, number] => Array.isArray(fold) && fold.length === 2 && isOffset(fold[0]) && isOffset(fold[1]) && fold[0] < fold[1])
+    .slice(0, 2_000);
+  if (folds.length > 0) state.folds = folds.map(([from, to]) => [from, to]);
+}
+
+function copyBooleanFields(value: Record<string, unknown>, state: TransferState): void {
+  for (const key of ["pinned", "previewSync", "untitled", "hasRecovery", "hasBom"] as const) {
+    if (typeof value[key] === "boolean") state[key] = value[key];
   }
+}
+
+/** Validates transferred or stored tab state field by field; bad fields are dropped. */
+export function parseTransferState(value: unknown): TransferState | undefined {
+  if (!isRecord(value) || !isRecoveryId(value.recoveryId)) return undefined;
+  const state: TransferState = { recoveryId: value.recoveryId };
+  copyBooleanFields(value, state);
+  if (typeof value.splitRatio === "number" && Number.isFinite(value.splitRatio)) state.splitRatio = clampSplitRatio(value.splitRatio);
+  const path = boundedString(value.path, 32_768);
+  const name = boundedString(value.name, 1_024, 1);
+  const version = boundedString(value.version, 256);
+  const encoding = boundedString(value.encoding, 64);
+  if (path !== undefined) state.path = path;
+  if (name !== undefined) state.name = name;
+  if (version !== undefined) state.version = version;
+  if (encoding !== undefined) state.encoding = encoding;
+  if (typeof value.lineEnding === "string" && LINE_ENDINGS.has(value.lineEnding)) {
+    state.lineEnding = value.lineEnding as OpenDocument["lineEnding"];
+  }
+  parseTransferView(value, state);
   return state;
 }
 

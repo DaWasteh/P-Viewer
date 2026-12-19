@@ -1,11 +1,13 @@
 <script lang="ts">
+  import type { Component } from "svelte";
   import { Columns2, Eye, LoaderCircle, Pencil, TriangleAlert, X } from "@lucide/svelte";
-  import EditorPane from "$lib/editor/EditorPane.svelte";
   import type { EditorSession } from "$lib/editor/session";
   import PreviewPane from "$lib/preview/PreviewPane.svelte";
+  import { getCachedEditorPane, loadEditorPane } from "$lib/preview/previewLoader";
   import { PreviewSyncController, type SyncMode } from "$lib/preview/sync";
   import type { AppSettings } from "$lib/settings/settings";
   import { fileIconUrl } from "./FileIconRegistry";
+  import { beginHorizontalResize, parseDividerKey } from "./resize";
   import { clampSplitRatio, tabIsDirty, type DocumentTab } from "./tabs";
   import type { ViewMode } from "./types";
 
@@ -18,6 +20,7 @@
     busy: boolean;
     installingUpdate: boolean;
     desktop: boolean;
+    ready?: boolean;
     session: EditorSession;
     previewScrollMemory: { top: number };
     onFocus: () => void;
@@ -45,6 +48,7 @@
     busy,
     installingUpdate,
     desktop,
+    ready = true,
     session,
     previewScrollMemory,
     onFocus,
@@ -102,36 +106,42 @@
 
   let workspace = $state<HTMLDivElement | null>(null);
   let resizingSplit = $state(false);
+  let EditorPaneComponent = $state.raw<Component<any> | null>(getCachedEditorPane());
+  let mountedEditorKey = $state<string | null>(null);
+
+  // Opening a document directly in View mode skips loading and mounting CodeMirror
+  // until the user actually switches to Edit or Split. Once mounted for this tab
+  // revision, the editor stays mounted when toggling back to View to keep undo history.
+  const shouldMountEditor = $derived(
+    ready && !binaryDocument && !restoring && (mode !== "view" || mountedEditorKey === instanceKey),
+  );
+
+  $effect(() => {
+    if (!shouldMountEditor) return;
+    mountedEditorKey = instanceKey;
+    if (!EditorPaneComponent) {
+      void loadEditorPane().then((component) => {
+        EditorPaneComponent = component;
+      });
+    }
+  });
 
   function startSplitResize(event: PointerEvent): void {
-    if (event.button !== 0 || !workspace) return;
-    event.preventDefault();
-    const divider = event.currentTarget as HTMLElement;
-    divider.setPointerCapture(event.pointerId);
-    resizingSplit = true;
-    const bounds = workspace.getBoundingClientRect();
-    const move = (moveEvent: PointerEvent) => {
-      onSplitRatioChange(clampSplitRatio((moveEvent.clientX - bounds.left) / bounds.width));
-    };
-    const end = () => {
-      resizingSplit = false;
-      divider.removeEventListener("pointermove", move);
-      divider.removeEventListener("pointerup", end);
-      divider.removeEventListener("pointercancel", end);
-    };
-    divider.addEventListener("pointermove", move);
-    divider.addEventListener("pointerup", end);
-    divider.addEventListener("pointercancel", end);
+    beginHorizontalResize(
+      event,
+      workspace,
+      (moveEvent, bounds) => onSplitRatioChange(clampSplitRatio((moveEvent.clientX - bounds.left) / bounds.width)),
+      (active) => (resizingSplit = active),
+    );
   }
 
   function handleSplitKey(event: KeyboardEvent): void {
-    const step = event.shiftKey ? 0.1 : 0.02;
-    if (event.key === "ArrowLeft") onSplitRatioChange(clampSplitRatio(splitRatio - step));
-    else if (event.key === "ArrowRight") onSplitRatioChange(clampSplitRatio(splitRatio + step));
-    else if (event.key === "Home") onSplitRatioChange(0.2);
-    else if (event.key === "End") onSplitRatioChange(0.8);
-    else if (event.key === "Enter") onSplitRatioChange(0.5);
-    else return;
+    const action = parseDividerKey(event);
+    if (!action) return;
+    if (action.kind === "delta") onSplitRatioChange(clampSplitRatio(splitRatio + action.delta));
+    else if (action.kind === "min") onSplitRatioChange(0.2);
+    else if (action.kind === "max") onSplitRatioChange(0.8);
+    else onSplitRatioChange(0.5);
     event.preventDefault();
   }
 </script>
@@ -270,23 +280,25 @@
       </div>
     {:else}
       <div class:hidden={mode === "view"} class="pane editor-pane" aria-label="Editor">
-        {#key instanceKey}
-          <EditorPane
-            value={document.content}
-            {session}
-            fileName={document.name}
-            readOnly={busy || installingUpdate}
-            theme={activeTheme}
-            fontSize={settings.editorFontSize}
-            wordWrap={settings.wordWrap && (document.fileType.kind === "text" || document.fileType.kind === "markdown")}
-            spellcheck={settings.spellcheck && (document.fileType.kind === "text" || document.fileType.kind === "markdown")}
-            formatting={formattingDialect}
-            documentPath={document.path}
-            sync={previewSync}
-            onChange={onContentChange}
-            {onCursorChange}
-          />
-        {/key}
+        {#if shouldMountEditor && EditorPaneComponent}
+          {#key instanceKey}
+            <EditorPaneComponent
+              value={document.content}
+              {session}
+              fileName={document.name}
+              readOnly={busy || installingUpdate}
+              theme={activeTheme}
+              fontSize={settings.editorFontSize}
+              wordWrap={settings.wordWrap && (document.fileType.kind === "text" || document.fileType.kind === "markdown")}
+              spellcheck={settings.spellcheck && (document.fileType.kind === "text" || document.fileType.kind === "markdown")}
+              formatting={formattingDialect}
+              documentPath={document.path}
+              sync={previewSync}
+              onChange={onContentChange}
+              {onCursorChange}
+            />
+          {/key}
+        {/if}
       </div>
 
       {#if mode === "split"}

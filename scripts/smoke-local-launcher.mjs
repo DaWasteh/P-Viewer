@@ -85,8 +85,8 @@ try {
   await expect(page.locator(".editor-pane")).toHaveCount(0);
   await page.getByRole("tab", { name: "records.jsonl", exact: true }).click();
   await page.getByRole("button", { name: "Split", exact: true }).click();
-  await expect(page.getByRole("region", { name: "JSON-Struktur" })).toContainText("Alpha");
-  await expect(page.getByRole("region", { name: "JSON-Struktur" })).toContainText("Beta");
+  const jsonRegion = page.getByRole("region", { name: "JSON-Struktur" });
+  for (const token of ["Alpha", "Beta"]) await expect(jsonRegion).toContainText(token);
   await page.getByRole("tab", { name: "smoke.txt", exact: true }).click();
   const editor = page.locator(".editor-pane .cm-content");
   // CodeMirror injects its styles at runtime; under the real Tauri CSP they must

@@ -23,14 +23,24 @@
   let expansionVersion = $state(0);
   let expandAll = $state(true);
   let copied = $state(false);
+  let hasRenderedOnce = false;
+  let lastFileName = "";
 
   const nodeCount = $derived(
     result.value === undefined ? 0 : countJsonNodes(result.value),
   );
+  const defaultExpandDepth = $derived(nodeCount > 1_000 ? 1 : 2);
 
   $effect(() => {
     const source = content;
     const name = fileName;
+    const immediate = !hasRenderedOnce || name !== lastFileName;
+    hasRenderedOnce = true;
+    lastFileName = name;
+    if (immediate) {
+      result = parseJsonDocument(source, name);
+      return;
+    }
     const timer = window.setTimeout(() => {
       result = parseJsonDocument(source, name);
     }, 100);
@@ -90,6 +100,7 @@
         <JsonNode
           value={result.value}
           keyName={null}
+          {defaultExpandDepth}
           {sortKeys}
           {expansionVersion}
           {expandAll}

@@ -15,6 +15,18 @@ import remarkRehype from "remark-rehype";
 import { unified } from "unified";
 import { visit } from "unist-util-visit";
 import { common } from "lowlight";
+import {
+  extractChunkOutline,
+  guardMarkdown,
+  MAX_MARKDOWN_CHARACTERS,
+  MAX_MARKDOWN_HEADINGS,
+  MAX_MARKDOWN_LINES,
+  nextUniqueSlug,
+  shouldChunkMarkdown,
+  splitMarkdownChunks,
+  type MarkdownChunk,
+  type MarkdownHeading,
+} from "./markdownChunks";
 import dockerfile from "highlight.js/lib/languages/dockerfile";
 import latex from "highlight.js/lib/languages/latex";
 import elixir from "highlight.js/lib/languages/elixir";
@@ -75,11 +87,8 @@ import dns from "highlight.js/lib/languages/dns";
 import gcode from "highlight.js/lib/languages/gcode";
 import svelteLike from "highlight.js/lib/languages/xml";
 
-export interface MarkdownHeading {
-  id: string;
-  depth: number;
-  text: string;
-}
+export { MAX_MARKDOWN_CHARACTERS, MAX_MARKDOWN_HEADINGS, MAX_MARKDOWN_LINES };
+export type { MarkdownChunk, MarkdownHeading };
 
 type CalloutKind = "note" | "tip" | "important" | "warning" | "caution";
 
@@ -140,53 +149,57 @@ function alignedBlock(alignment: string, children: Content[], position: Html["po
  * the blank-line form (open tag, Markdown, close tag) and the compact form are
  * understood; all other raw HTML goes through rehype-raw.
  */
+function rebaseFragmentPositions(fragment: Root, child: Html, inner: string): void {
+  const position = child.position;
+  const base = (position?.start.offset ?? 0) + child.value.indexOf(inner, child.value.indexOf(">") + 1);
+  visit(fragment, (node) => {
+    if (!node.position) return;
+    if (!position) { node.position = undefined; return; }
+    node.position.start.line += position.start.line;
+    node.position.end.line += position.start.line;
+    node.position.start.offset = (node.position.start.offset ?? 0) + base;
+    node.position.end.offset = (node.position.end.offset ?? 0) + base;
+  });
+}
+
+function tryHandleAlignHtml(child: Html, open: AlignedBlock[], output: Content[]): boolean {
+  const value = child.value.trim();
+  const compact = ALIGN_BLOCK.exec(value);
+  if (compact) {
+    const fragment = fragmentParser.parse(compact[3]);
+    rebaseFragmentPositions(fragment, child, compact[3]);
+    const block = alignedBlock(compact[2], fragment.children as Content[], child.position);
+    (open.at(-1)?.children ?? output).push(block as unknown as Content);
+    return true;
+  }
+  const opening = ALIGN_OPEN.exec(value);
+  if (opening) {
+    const block = alignedBlock(opening[2], [], child.position);
+    (open.at(-1)?.children ?? output).push(block as unknown as Content);
+    open.push(block);
+    return true;
+  }
+  if (ALIGN_CLOSE.test(value) && open.length > 0) {
+    const block = open.pop()!;
+    if (block.position && child.position) block.position.end = { ...child.position.end };
+    return true;
+  }
+  return false;
+}
+
+const ALIGN_RECURSIVE_TYPES = new Set(["blockquote", "listItem", "list", "alignedBlock"]);
+
 function remarkAlignment() {
   const transform = (parent: Parent) => {
     const output: Content[] = [];
     const open: AlignedBlock[] = [];
     for (const child of parent.children as Content[]) {
-      if (child.type === "html") {
-        const value = child.value.trim();
-        const compact = ALIGN_BLOCK.exec(value);
-        if (compact) {
-          const fragment = fragmentParser.parse(compact[3]);
-          // Inner lines start below the opening tag. rehype-raw maps positions
-          // through offsets, so they are rebased onto the file as well.
-          const position = child.position;
-          const base = (position?.start.offset ?? 0) + child.value.indexOf(compact[3], child.value.indexOf(">") + 1);
-          visit(fragment, (node) => {
-            if (!node.position) return;
-            if (!position) {
-              node.position = undefined;
-              return;
-            }
-            node.position.start.line += position.start.line;
-            node.position.end.line += position.start.line;
-            node.position.start.offset = (node.position.start.offset ?? 0) + base;
-            node.position.end.offset = (node.position.end.offset ?? 0) + base;
-          });
-          const block = alignedBlock(compact[2], fragment.children as Content[], child.position);
-          (open.at(-1)?.children ?? output).push(block as unknown as Content);
-          continue;
-        }
-        const opening = ALIGN_OPEN.exec(value);
-        if (opening) {
-          const block = alignedBlock(opening[2], [], child.position);
-          (open.at(-1)?.children ?? output).push(block as unknown as Content);
-          open.push(block);
-          continue;
-        }
-        if (ALIGN_CLOSE.test(value) && open.length > 0) {
-          const block = open.pop()!;
-          if (block.position && child.position) block.position.end = { ...child.position.end };
-          continue;
-        }
-      }
+      if (child.type === "html" && tryHandleAlignHtml(child, open, output)) continue;
       (open.at(-1)?.children ?? output).push(child);
     }
     parent.children = output as Parent["children"];
     for (const child of output) {
-      if ("children" in child && (child.type === "blockquote" || child.type === "listItem" || child.type === "list" || (child as { type: string }).type === "alignedBlock")) {
+      if ("children" in child && ALIGN_RECURSIVE_TYPES.has((child as { type: string }).type)) {
         transform(child as Parent);
       }
     }
@@ -205,14 +218,15 @@ const SOURCE_MAPPED_TAGS = new Set([
  * jump to the source (issue #2). Values are plain line numbers.
  */
 function rehypeSourceLines() {
-  return (tree: HastRoot) => {
+  return (tree: HastRoot, file: { data: Record<string, unknown> }) => {
+    const lineOffset = typeof file.data.lineOffset === "number" ? file.data.lineOffset : 0;
     visit(tree, "element", (node: Element) => {
       const position = node.position;
       if (!position || !SOURCE_MAPPED_TAGS.has(node.tagName)) return;
       node.properties = {
         ...node.properties,
-        dataSourceStart: String(position.start.line),
-        dataSourceEnd: String(position.end.line),
+        dataSourceStart: String(position.start.line + lineOffset),
+        dataSourceEnd: String(position.end.line + lineOffset),
       };
     });
   };
@@ -255,16 +269,23 @@ const HEADING_TAG = /^h([1-6])$/;
 function rehypeCollectHeadings() {
   return (tree: HastRoot, file: { data: Record<string, unknown> }) => {
     const headings: MarkdownHeading[] = [];
+    const slugCounts = file.data.slugCounts as Map<string, number> | undefined;
+    const chunkIndex = typeof file.data.chunkIndex === "number" ? file.data.chunkIndex : undefined;
     visit(tree, "element", (node: Element) => {
       const depth = HEADING_TAG.exec(node.tagName)?.[1];
       if (!depth || headings.length >= MAX_MARKDOWN_HEADINGS) return;
       // The visually hidden footnote label is not part of the document outline.
       const className = node.properties.className;
       if (Array.isArray(className) && className.includes("sr-only")) return;
-      const id = node.properties.id;
       const text = hastToString(node).trim();
-      if (typeof id !== "string" || !text) return;
-      headings.push({ id, depth: Number(depth), text });
+      if (!text) return;
+      let id = node.properties.id;
+      if (slugCounts && (typeof id !== "string" || !id.startsWith(CLOBBER_PREFIX))) {
+        id = nextUniqueSlug(text, slugCounts);
+        node.properties.id = id;
+      }
+      if (typeof id !== "string") return;
+      headings.push({ id, depth: Number(depth), text, ...(chunkIndex !== undefined ? { chunkIndex } : {}) });
     });
     file.data.headings = headings;
   };
@@ -330,6 +351,8 @@ const highlightLanguages = {
   handlebars,
   http,
   django,
+  jinja: django,
+  jinja2: django,
   x86asm,
   armasm,
   matlab,
@@ -395,30 +418,71 @@ const renderer = unified()
   })
   .use(rehypeStringify);
 
-export const MAX_MARKDOWN_CHARACTERS = 500_000;
-export const MAX_MARKDOWN_LINES = 5_000;
-export const MAX_MARKDOWN_HEADINGS = 300;
-
-function guardMarkdown(source: string): void {
-  let lines = 1;
-  let markers = 0;
-  if (source.length > MAX_MARKDOWN_CHARACTERS) throw new Error("Markdown-Vorschau auf 500.000 Zeichen begrenzt; der Quelltext bleibt vollständig verfügbar.");
-  for (const c of source) {
-    if (c === "\n" && ++lines > MAX_MARKDOWN_LINES) throw new Error("Markdown-Vorschau auf 5.000 Zeilen begrenzt; der Quelltext bleibt vollständig verfügbar.");
-    if ("[]*_`$|>".includes(c) && ++markers > 20_000) throw new Error("Dieses Markdown ist für die Live-Vorschau zu komplex; bitte den Editor verwenden.");
-  }
-}
-
 export interface RenderedMarkdown {
   html: string;
   /** Outline of the rendered document, including headings written as HTML. */
   headings: MarkdownHeading[];
 }
 
-export function renderMarkdownDocument(source: string): RenderedMarkdown {
+export type MarkdownRenderPlan =
+  | { mode: "single"; html: string; headings: MarkdownHeading[] }
+  | { mode: "chunked"; chunks: MarkdownChunk[]; referenceBlock: string; initialHeadings: MarkdownHeading[] };
+
+export function renderMarkdownChunk(
+  chunk: MarkdownChunk,
+  slugCounts: Map<string, number>,
+  referenceBlock = "",
+): RenderedMarkdown {
+  const value = referenceBlock ? `${chunk.source}\n\n${referenceBlock}` : chunk.source;
+  const file = renderer.processSync({
+    value,
+    data: { lineOffset: chunk.startLine - 1, slugCounts, chunkIndex: chunk.index },
+  });
+  return {
+    html: String(file),
+    headings: (file.data.headings as MarkdownHeading[] | undefined) ?? [],
+  };
+}
+
+/**
+ * Decides between single-pass rendering for typical files and chunked rendering
+ * for large documents so multi-megabyte Markdown files open instantaneously.
+ */
+export function planMarkdownRender(source: string): MarkdownRenderPlan {
   guardMarkdown(source);
+  if (shouldChunkMarkdown(source)) {
+    const { chunks, referenceBlock, hasFootnotes } = splitMarkdownChunks(source);
+    if (chunks.length > 1 && (!hasFootnotes || source.length > 400_000)) {
+      return {
+        mode: "chunked",
+        chunks,
+        referenceBlock,
+        initialHeadings: extractChunkOutline(chunks),
+      };
+    }
+  }
   const file = renderer.processSync(source);
-  return { html: String(file), headings: (file.data.headings as MarkdownHeading[] | undefined) ?? [] };
+  return {
+    mode: "single",
+    html: String(file),
+    headings: (file.data.headings as MarkdownHeading[] | undefined) ?? [],
+  };
+}
+
+export function renderMarkdownDocument(source: string): RenderedMarkdown {
+  const plan = planMarkdownRender(source);
+  if (plan.mode === "single") return { html: plan.html, headings: plan.headings };
+  const slugCounts = new Map<string, number>();
+  const parts: string[] = [];
+  const headings: MarkdownHeading[] = [];
+  for (const chunk of plan.chunks) {
+    const rendered = renderMarkdownChunk(chunk, slugCounts, plan.referenceBlock);
+    parts.push(rendered.html);
+    for (const heading of rendered.headings) {
+      if (headings.length < MAX_MARKDOWN_HEADINGS) headings.push(heading);
+    }
+  }
+  return { html: parts.join("\n"), headings };
 }
 
 export function renderMarkdown(source: string): string {

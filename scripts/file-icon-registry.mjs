@@ -8,14 +8,14 @@
 import { createHash } from "node:crypto";
 import { deflateSync } from "node:zlib";
 
-export const ICON_SIZES_REQUIRED = [16, 32, 48, 256];
-export const PREVIEW_SIZE = 32;
+const ICON_SIZES_REQUIRED = [16, 32, 48, 256];
+const PREVIEW_SIZE = 32;
 
 /** Category fallbacks when neither the extension nor its format group has an icon. */
-export const CATEGORY_ICONS = { code: "conf", text: "txt", image: "png", document: "pdf" };
+const CATEGORY_ICONS = { code: "conf", text: "txt", image: "png", document: "pdf" };
 
 /** File names that win over their extension (matched case-insensitively). */
-export const FILE_NAME_ICONS = {
+const FILE_NAME_ICONS = {
   dockerfile: "dockerfile",
   containerfile: "dockerfile",
   makefile: "make",
@@ -48,7 +48,7 @@ const CANONICAL_PREFERENCE = [
   "scala", "php", "lua", "yaml", "less", "srt", "tsv", "psm1",
 ];
 
-export function categoryForKind(kind) {
+function categoryForKind(kind) {
   if (kind === "markdown" || kind === "text") return "text";
   if (kind === "image") return "image";
   if (kind === "pdf") return "document";
@@ -169,7 +169,7 @@ export function supportedKinds(fileTypesSource) {
  * Icon for every supported extension: its own delivered icon, otherwise the
  * first icon of its format group, otherwise its category icon.
  */
-export function resolveExtensionIcons(sources, associations, kinds, available) {
+function resolveExtensionIcons(sources, associations, kinds, available) {
   const categories = resolveNamed(CATEGORY_ICONS, sources, available);
   const resolved = {};
   for (const group of associations) {

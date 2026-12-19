@@ -94,61 +94,51 @@ function validateIcons(groups, registry, files) {
   }
 }
 
+function validateGroup(group, ids, progIds, extensions) {
+  if (!/^[a-z][a-z0-9-]*$/.test(group.id) || ids.has(group.id)) {
+    throw new Error(`Ungültige oder doppelte Zuordnungs-ID: ${group.id}`);
+  }
+  if (!/^PViewer\.[A-Za-z0-9]+$/.test(group.progId) || progIds.has(group.progId)) {
+    throw new Error(`Ungültige oder doppelte Windows-ProgID: ${group.progId}`);
+  }
+  if (typeof group.label !== "string" || group.label.trim() === "") {
+    throw new Error(`Formatgruppe ${group.id} enthält keine Bezeichnung.`);
+  }
+  if (typeof group.description !== "string" || group.description.trim() === "") {
+    throw new Error(`Formatgruppe ${group.id} enthält keine Beschreibung.`);
+  }
+  if (!Array.isArray(group.extensions) || group.extensions.length === 0) {
+    throw new Error(`Formatgruppe ${group.id} enthält keine Dateiendung.`);
+  }
+  if (typeof group.mimeType !== "string" || !/^[^/\s]+\/[^/\s]+$/.test(group.mimeType)) {
+    throw new Error(`Formatgruppe ${group.id} enthält keinen gültigen MIME-Typ.`);
+  }
+  const invalidContentType = !Array.isArray(group.contentTypes) || group.contentTypes.length === 0 ||
+    group.contentTypes.some((entry) => typeof entry !== "string" || !/^[A-Za-z0-9.-]+$/.test(entry));
+  if (invalidContentType) throw new Error(`Formatgruppe ${group.id} enthält keinen gültigen macOS-Inhaltstyp.`);
+  ids.add(group.id);
+  progIds.add(group.progId);
+  for (const extension of group.extensions) {
+    if (!/^[a-z0-9][a-z0-9+-]*$/.test(extension) || extensions.has(extension)) {
+      throw new Error(`Ungültige oder doppelte Dateiendung: ${extension}`);
+    }
+    extensions.add(extension);
+  }
+}
+
 function validateAssociations(groups, source) {
   if (!Array.isArray(groups) || groups.length === 0) {
     throw new Error("associations.json muss mindestens eine Formatgruppe enthalten.");
   }
-
-  const typeBlock = source.match(
-    /const TYPES:[\s\S]*?= \{([\s\S]*?)\n\};\n\nconst SPECIAL_NAMES/,
-  )?.[1];
+  const typeBlock = source.match(/const TYPES:[\s\S]*?= \{([\s\S]*?)\n\};\n\nconst SPECIAL_NAMES/)?.[1];
   if (!typeBlock) throw new Error("Unterstützte Dateiendungen konnten nicht gelesen werden.");
 
   // Keys with hyphens (`"code-workspace"`) are quoted in the TypeScript source.
-  const supported = [
-    ...typeBlock.matchAll(/^\s{2}"?([a-z0-9][\w-]*)"?:/gm),
-  ].map((match) => match[1]);
+  const supported = [...typeBlock.matchAll(/^\s{2}"?([a-z0-9][\w-]*)"?:/gm)].map((match) => match[1]);
   const ids = new Set();
   const progIds = new Set();
   const extensions = new Set();
-
-  for (const group of groups) {
-    if (!/^[a-z][a-z0-9-]*$/.test(group.id) || ids.has(group.id)) {
-      throw new Error(`Ungültige oder doppelte Zuordnungs-ID: ${group.id}`);
-    }
-    if (!/^PViewer\.[A-Za-z0-9]+$/.test(group.progId) || progIds.has(group.progId)) {
-      throw new Error(`Ungültige oder doppelte Windows-ProgID: ${group.progId}`);
-    }
-    if (typeof group.label !== "string" || group.label.trim() === "") {
-      throw new Error(`Formatgruppe ${group.id} enthält keine Bezeichnung.`);
-    }
-    if (typeof group.description !== "string" || group.description.trim() === "") {
-      throw new Error(`Formatgruppe ${group.id} enthält keine Beschreibung.`);
-    }
-    if (!Array.isArray(group.extensions) || group.extensions.length === 0) {
-      throw new Error(`Formatgruppe ${group.id} enthält keine Dateiendung.`);
-    }
-    if (typeof group.mimeType !== "string" || !/^[^/\s]+\/[^/\s]+$/.test(group.mimeType)) {
-      throw new Error(`Formatgruppe ${group.id} enthält keinen gültigen MIME-Typ.`);
-    }
-    if (
-      !Array.isArray(group.contentTypes) ||
-      group.contentTypes.length === 0 ||
-      group.contentTypes.some(
-        (contentType) => typeof contentType !== "string" || !/^[A-Za-z0-9.-]+$/.test(contentType),
-      )
-    ) {
-      throw new Error(`Formatgruppe ${group.id} enthält keinen gültigen macOS-Inhaltstyp.`);
-    }
-    ids.add(group.id);
-    progIds.add(group.progId);
-    for (const extension of group.extensions) {
-      if (!/^[a-z0-9][a-z0-9+-]*$/.test(extension) || extensions.has(extension)) {
-        throw new Error(`Ungültige oder doppelte Dateiendung: ${extension}`);
-      }
-      extensions.add(extension);
-    }
-  }
+  for (const group of groups) validateGroup(group, ids, progIds, extensions);
 
   const missing = supported.filter((extension) => !extensions.has(extension));
   const unexpected = [...extensions].filter((extension) => !supported.includes(extension));

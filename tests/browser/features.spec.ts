@@ -72,11 +72,30 @@ test("find and replace works like VS Code with counter, replace all and undo", a
   await expect(editor(page)).toHaveText("eins zwei eins drei eins");
 });
 
-test("tab context menu acts on the right-clicked tab, protects pinned tabs and can be undone", async ({ page }) => {
-  await mockDesktop(page, "a.md", "A");
+async function startWithFixture(page: import("@playwright/test").Page, name: string, content: string, extraPaths: string[] = []): Promise<void> {
+  await mockDesktop(page, name, content);
   await page.goto("/");
-  await expect(page.getByRole("tab", { name: "a.md", exact: true })).toBeVisible();
-  await openDocuments(page, ["C:/fixtures/b.md", "C:/fixtures/c.md", "C:/fixtures/d.md"]);
+  await expect(page.getByRole("tab", { name, exact: true })).toBeVisible();
+  if (extraPaths.length > 0) await openDocuments(page, extraPaths);
+}
+
+async function seedRestoredSession(
+  page: import("@playwright/test").Page,
+  session: Record<string, unknown>,
+  recovery: Record<string, string>,
+): Promise<void> {
+  await mockDesktop(page, "unused.md", "Disk text");
+  await page.addInitScript(({ serialized, saved }) => {
+    const native = (window as any).__testNative;
+    native.pendingPaths = [];
+    native.recovery = saved;
+    native.sessionRestore = [serialized];
+  }, { serialized: JSON.stringify(session), saved: recovery });
+  await page.goto("/");
+}
+
+test("tab context menu acts on the right-clicked tab, protects pinned tabs and can be undone", async ({ page }) => {
+  await startWithFixture(page, "a.md", "A", ["C:/fixtures/b.md", "C:/fixtures/c.md", "C:/fixtures/d.md"]);
   await expect(page.getByRole("tab")).toHaveCount(4);
 
   await page.getByRole("tab", { name: "c.md", exact: true }).click({ button: "right" });
@@ -104,10 +123,7 @@ test("tab context menu acts on the right-clicked tab, protects pinned tabs and c
 });
 
 test("bulk close asks once for all unsaved tabs and never drops them silently", async ({ page }) => {
-  await mockDesktop(page, "a.md", "A");
-  await page.goto("/");
-  await expect(page.getByRole("tab", { name: "a.md", exact: true })).toBeVisible();
-  await openDocuments(page, ["C:/fixtures/b.md"]);
+  await startWithFixture(page, "a.md", "A", ["C:/fixtures/b.md"]);
   await expect(page.getByRole("tab", { name: "b.md", exact: true })).toHaveAttribute("aria-selected", "true");
   await editor(page).click();
   await page.keyboard.insertText("!");
@@ -167,12 +183,9 @@ test("tabs that do not fit move into a searchable overflow menu without changing
 });
 
 test("session restore brings back tabs lazily, unsaved text and view state", async ({ page }) => {
-  await mockDesktop(page, "unused.md", "Disk text");
-  await page.addInitScript(() => {
-    const native = (window as any).__testNative;
-    native.pendingPaths = [];
-    native.recovery = { "r-b": "B unsaved", "r-c": "Untitled recovered" };
-    native.sessionRestore = [JSON.stringify({
+  await seedRestoredSession(
+    page,
+    {
       version: 1,
       activeRecoveryId: "r-b",
       tabs: [
@@ -181,9 +194,9 @@ test("session restore brings back tabs lazily, unsaved text and view state", asy
         { recoveryId: "r-c", path: "", name: "Notiz.txt", untitled: true, mode: "edit", hasRecovery: true },
         { recoveryId: "../broken", path: "C:/x.md", name: "x.md", mode: "edit" },
       ],
-    })];
-  });
-  await page.goto("/");
+    },
+    { "r-b": "B unsaved", "r-c": "Untitled recovered" },
+  );
   await expect(page.getByRole("tab", { name: "b.md Ungespeichert" })).toHaveAttribute("aria-selected", "true");
   await expect(page.getByRole("tab")).toHaveCount(3);
   await expect(page.getByRole("tab").first()).toHaveAccessibleName("a.md Angeheftet");
@@ -203,17 +216,14 @@ test("session restore brings back tabs lazily, unsaved text and view state", asy
 });
 
 test("a file changed on disk since the last session is never overwritten silently", async ({ page }) => {
-  await mockDesktop(page, "unused.md", "Disk text");
-  await page.addInitScript(() => {
-    const native = (window as any).__testNative;
-    native.pendingPaths = [];
-    native.recovery = { "r-b": "Recovered text" };
-    native.sessionRestore = [JSON.stringify({
+  await seedRestoredSession(
+    page,
+    {
       version: 1,
       tabs: [{ recoveryId: "r-b", path: "C:/fixtures/b.md", name: "b.md", untitled: false, mode: "edit", hasRecovery: true, version: "older-version" }],
-    })];
-  });
-  await page.goto("/");
+    },
+    { "r-b": "Recovered text" },
+  );
   await expect(editor(page)).toHaveText("Recovered text");
   await expect(page.getByRole("status").filter({ hasText: "außerhalb von P-Viewer geändert" })).toBeVisible();
   await page.evaluate(() => { (window as any).__testNative.writeError = "Die Datei wurde außerhalb von P-Viewer geändert."; });
@@ -599,4 +609,38 @@ test("View mode supports Ctrl+F search, font zoom shortcuts, and CSV sorting/fil
   await page.keyboard.press("ControlOrMeta+f");
   await expect(page.getByRole("button", { name: "Split", exact: true })).toHaveAttribute("aria-pressed", "true");
   await expect(page.getByLabel("Suchen", { exact: true })).toBeFocused();
+});
+
+test("large multi-section Markdown renders progressively in View mode with outline jumps and jinja highlighting", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const sections = Array.from({ length: 45 }, (_, index) => [
+    `## Modell-${index + 1}.gguf`,
+    "",
+    "| Metadaten-Schlüssel | Wert |",
+    "|---|---|",
+    ...Array.from({ length: 35 }, (_, row) => `| \`key.${row}\` | \`wert_${index + 1}_${row}\` |`),
+    "",
+    "```jinja",
+    "{%- if messages %}",
+    "  {{- messages[0].content }}",
+    "{%- endif %}",
+    "```",
+    "",
+  ].join("\n"));
+  const hugeMarkdown = `# GGUF Modelle\n\n${sections.join("\n")}`;
+  await mockDesktop(page, "models_metadata.md", hugeMarkdown);
+  await page.goto("/");
+  await expect(page.getByRole("tab", { name: "models_metadata.md", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "View", exact: true }).click();
+
+  await expect(page.locator(".render-error")).toHaveCount(0);
+  await expect(page.locator(".markdown-body h1")).toContainText("GGUF Modelle");
+  await expect(page.locator(".markdown-body .md-chunk").first()).toBeVisible();
+  await expect(page.locator(".markdown-body code.language-jinja").first()).toHaveClass(/hljs/);
+
+  // Clicking the very last outline entry forces rendering up to that chunk and jumps straight there.
+  const lastOutline = page.locator(".outline button").filter({ hasText: "Modell-45.gguf" });
+  await expect(lastOutline).toBeVisible();
+  await lastOutline.click();
+  await expect(page.locator(".markdown-body h2", { hasText: "Modell-45.gguf" })).toBeVisible();
 });

@@ -462,7 +462,7 @@ const SPECIAL_NAME_CASE: Record<string, string> = Object.fromEntries(
 );
 
 /** Kinds delivered as read-only binary payloads instead of editable text. */
-export const BINARY_KINDS: ReadonlySet<DocumentKind> = new Set<DocumentKind>(["image", "pdf"]);
+const BINARY_KINDS: ReadonlySet<DocumentKind> = new Set<DocumentKind>(["image", "pdf"]);
 
 export function isBinaryKind(kind: DocumentKind): boolean {
   return BINARY_KINDS.has(kind);
@@ -602,10 +602,26 @@ export function detectFileType(fileName: string): FileTypeInfo {
 }
 
 export function countLines(content: string): number {
-  return content.length === 0 ? 1 : content.split(/\r\n|\r|\n/).length;
+  if (content.length === 0) return 1;
+  let lines = 1;
+  for (let i = 0; i < content.length; i += 1) {
+    const code = content.charCodeAt(i);
+    if (code === 10) {
+      lines += 1;
+    } else if (code === 13) {
+      lines += 1;
+      if (content.charCodeAt(i + 1) === 10) i += 1;
+    }
+  }
+  return lines;
 }
 
+const WORD_PATTERN = /[\p{L}\p{N}_'-]+/gu;
+
 export function countWords(content: string): number {
-  const matches = content.trim().match(/[\p{L}\p{N}_'-]+/gu);
-  return matches?.length ?? 0;
+  if (!content) return 0;
+  WORD_PATTERN.lastIndex = 0;
+  let count = 0;
+  while (WORD_PATTERN.exec(content) !== null) count += 1;
+  return count;
 }

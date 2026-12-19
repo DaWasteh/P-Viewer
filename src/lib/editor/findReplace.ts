@@ -22,7 +22,7 @@ import { EditorView, ViewPlugin, keymap, runScopeHandlers, type Panel, type View
  */
 
 /** Counting stops here so huge documents stay responsive while typing. */
-export const MAX_COUNTED_MATCHES = 9_999;
+const MAX_COUNTED_MATCHES = 9_999;
 
 export interface MatchCount {
   total: number;

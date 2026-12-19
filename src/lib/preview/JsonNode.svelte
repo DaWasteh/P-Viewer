@@ -9,6 +9,7 @@
     keyName?: string | null;
     keyIsIndex?: boolean;
     depth?: number;
+    defaultExpandDepth?: number;
     isLast?: boolean;
     sortKeys?: boolean;
     expansionVersion?: number;
@@ -16,11 +17,14 @@
     theme?: "dark" | "light";
   }
 
+  const PAGE_SIZE = 200;
+
   let {
     value,
     keyName = null,
     keyIsIndex = false,
     depth = 0,
+    defaultExpandDepth = 2,
     isLast = true,
     sortKeys = false,
     expansionVersion = 0,
@@ -28,7 +32,8 @@
     theme = "dark",
   }: Props = $props();
 
-  let expanded = $state(untrack(() => depth < 2));
+  let expanded = $state(untrack(() => depth < defaultExpandDepth));
+  let visibleLimit = $state(PAGE_SIZE);
   let previousValue = untrack(() => value);
 
   const isArray = $derived(Array.isArray(value));
@@ -61,8 +66,12 @@
   $effect(() => {
     if (value === previousValue) return;
     previousValue = value;
-    expanded = depth < 2;
+    visibleLimit = PAGE_SIZE;
+    expanded = depth < defaultExpandDepth;
   });
+
+  const visibleEntries = $derived(entries.length > visibleLimit ? entries.slice(0, visibleLimit) : entries);
+  const remainingCount = $derived(Math.max(0, entries.length - visibleEntries.length));
 
   function primitiveClass(): string {
     if (value === null) return "null";
@@ -111,12 +120,13 @@
 
   {#if isContainer && expanded}
     <div class="children">
-      {#each entries as [childKey, childValue], index (childKey)}
+      {#each visibleEntries as [childKey, childValue], index (childKey)}
         <JsonNode
           value={childValue}
           keyName={childKey}
           keyIsIndex={isArray}
           depth={depth + 1}
+          {defaultExpandDepth}
           isLast={index === entries.length - 1}
           {sortKeys}
           {expansionVersion}
@@ -124,6 +134,14 @@
           {theme}
         />
       {/each}
+      {#if remainingCount > 0}
+        <div class="more-line" style={`--depth: ${depth + 1}`}>
+          <span class="toggle-spacer"></span>
+          <button class="more-button" onclick={() => (visibleLimit += PAGE_SIZE)}>
+            Weitere {Math.min(PAGE_SIZE, remainingCount).toLocaleString("de-DE")} von {remainingCount.toLocaleString("de-DE")} Einträgen anzeigen …
+          </button>
+        </div>
+      {/if}
     </div>
     <div class="closing-line">
       <span class="toggle-spacer"></span>
@@ -265,5 +283,37 @@
 
   .light .value-boolean {
     color: #a05c26;
+  }
+
+  .more-line {
+    display: flex;
+    min-height: 25px;
+    align-items: center;
+    padding-left: calc(var(--depth) * 18px);
+  }
+
+  .more-button {
+    padding: 2px 8px;
+    border: 1px solid #323746;
+    border-radius: 4px;
+    color: #9ba8ff;
+    background: #1a1e29;
+    cursor: pointer;
+    font-family: var(--font-ui);
+    font-size: 11px;
+  }
+
+  .more-button:hover {
+    background: #242a3b;
+  }
+
+  .light .more-button {
+    border-color: #d2d7e6;
+    color: #3a52c4;
+    background: #f0f3fb;
+  }
+
+  .light .more-button:hover {
+    background: #e3e8f8;
   }
 </style>

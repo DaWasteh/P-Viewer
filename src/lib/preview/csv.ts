@@ -2,9 +2,9 @@ export type CsvDelimiter = "," | ";" | "\t" | "|";
 export type CsvDelimiterChoice = CsvDelimiter | "auto";
 
 export const MAX_CSV_ROWS = 5_000;
-export const MAX_CSV_COLUMNS = 256;
+const MAX_CSV_COLUMNS = 256;
 export const MAX_CSV_CELLS = 20_000;
-export const MAX_CSV_CHARACTERS = 4_000_000;
+export const MAX_CSV_CHARACTERS = 16_000_000;
 
 export interface CsvTable {
   delimiter: CsvDelimiter;
@@ -71,19 +71,7 @@ function countOutsideQuotes(line: string, delimiter: string): number {
   return count;
 }
 
-export function parseCsv(
-  content: string,
-  delimiterChoice: CsvDelimiterChoice = "auto",
-  fileName = "",
-): CsvTable {
-  if (content.length > MAX_CSV_CHARACTERS) return {
-    delimiter: delimiterChoice === "auto" ? detectCsvDelimiter(content, fileName) : delimiterChoice,
-    rows: [], columnCount: 0, totalRows: 0, truncatedRows: true,
-    truncatedColumns: false, numericColumns: [],
-    warning: "CSV-Vorschau auf 4 Millionen Zeichen begrenzt. Der vollständige Quelltext bleibt im Editor verfügbar.",
-  };
-  const delimiter =
-    delimiterChoice === "auto" ? detectCsvDelimiter(content, fileName) : delimiterChoice;
+function scanCsvRecords(content: string, delimiter: CsvDelimiter) {
   const rows: string[][] = [];
   let row: string[] = [];
   let field = "";
@@ -107,11 +95,8 @@ export function parseCsv(
       columnCount = Math.max(columnCount, row.length);
       const rowLimit = Math.min(MAX_CSV_ROWS, Math.floor(MAX_CSV_CELLS / Math.max(1, columnCount)));
       if (rows.length > rowLimit) { rows.length = rowLimit; truncatedRows = true; }
-      if (rows.length < rowLimit) {
-        rows.push(row);
-      } else {
-        truncatedRows = true;
-      }
+      if (rows.length < rowLimit) rows.push(row);
+      else truncatedRows = true;
     }
     row = [];
     explicitRecord = false;
@@ -120,28 +105,16 @@ export function parseCsv(
   for (let index = 0; index < content.length; index += 1) {
     const character = content[index];
     if (quoted) {
-      if (character === '"') {
-        if (content[index + 1] === '"') {
-          field += '"';
-          index += 1;
-        } else {
-          quoted = false;
-        }
-      } else {
-        field += character;
-      }
-      continue;
-    }
-
-    if (character === '"' && field === "") {
+      if (character === '"' && content[index + 1] === '"') { field += '"'; index += 1; }
+      else if (character === '"') quoted = false;
+      else field += character;
+    } else if (character === '"' && field === "") {
       quoted = true;
       explicitRecord = true;
     } else if (character === delimiter) {
       finishField();
-    } else if (character === "\r") {
-      if (content[index + 1] === "\n") index += 1;
-      finishRow();
-    } else if (character === "\n") {
+    } else if (character === "\r" || character === "\n") {
+      if (character === "\r" && content[index + 1] === "\n") index += 1;
       finishRow();
     } else {
       field += character;
@@ -149,25 +122,30 @@ export function parseCsv(
   }
   const warning = quoted ? "Nicht geschlossenes Anführungszeichen: Die letzte CSV-Zeile ist unvollständig." : undefined;
   if (field !== "" || row.length > 0 || explicitRecord) finishRow();
+  return { rows, columnCount, totalRows, truncatedRows, truncatedColumns, warning };
+}
 
-  // The table pads short rows: budget the rectangle, not just stored values.
-  const visibleRows = Math.min(MAX_CSV_ROWS, Math.floor(MAX_CSV_CELLS / Math.max(1, columnCount)));
-  if (rows.length > visibleRows) { rows.length = visibleRows; truncatedRows = true; }
-  const numericColumns = Array.from({ length: columnCount }, (_, column) => {
-    const values = rows.slice(1).map((entry) => entry[column] ?? "").filter((value) => value.trim());
+export function parseCsv(
+  content: string,
+  delimiterChoice: CsvDelimiterChoice = "auto",
+  fileName = "",
+): CsvTable {
+  const delimiter = delimiterChoice === "auto" ? detectCsvDelimiter(content, fileName) : delimiterChoice;
+  if (content.length > MAX_CSV_CHARACTERS) {
+    return {
+      delimiter, rows: [], columnCount: 0, totalRows: 0, truncatedRows: true,
+      truncatedColumns: false, numericColumns: [],
+      warning: "CSV-Vorschau auf 16 Millionen Zeichen begrenzt. Der vollständige Quelltext bleibt im Editor verfügbar.",
+    };
+  }
+  const scanned = scanCsvRecords(content, delimiter);
+  const visibleRows = Math.min(MAX_CSV_ROWS, Math.floor(MAX_CSV_CELLS / Math.max(1, scanned.columnCount)));
+  if (scanned.rows.length > visibleRows) { scanned.rows.length = visibleRows; scanned.truncatedRows = true; }
+  const numericColumns = Array.from({ length: scanned.columnCount }, (_, column) => {
+    const values = scanned.rows.slice(1).map((entry) => entry[column] ?? "").filter((value) => value.trim());
     return values.length > 0 && values.every((value) => isNumericValue(value));
   });
-
-  return {
-    delimiter,
-    rows,
-    columnCount,
-    totalRows,
-    truncatedRows,
-    truncatedColumns,
-    numericColumns,
-    warning,
-  };
+  return { delimiter, ...scanned, numericColumns };
 }
 
 export function isNumericValue(value: string): boolean {

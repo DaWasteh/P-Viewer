@@ -9,7 +9,7 @@ import type { ViewMode } from "./types";
  * keeps unsaved text in separate recovery files. Hidden-in-overflow state is
  * never stored: it is derived from the current window width.
  */
-export const SESSION_VERSION = 1;
+const SESSION_VERSION = 1;
 
 export interface SessionTab extends TransferState {
   path: string;
@@ -61,6 +61,39 @@ export function sessionTabFor(tab: DocumentTab, view: TabViewState | undefined, 
   return entry;
 }
 
+function parseSessionTabs(rawTabs: unknown[]): { tabs: SessionTab[]; seen: Set<string> } {
+  const tabs: SessionTab[] = [];
+  const seen = new Set<string>();
+  for (const candidate of rawTabs) {
+    const state = parseTransferState(candidate);
+    if (!state || seen.has(state.recoveryId)) continue;
+    const record = candidate as Record<string, unknown>;
+    const mode = VIEW_MODES.includes(record.mode as ViewMode) ? (record.mode as ViewMode) : "edit";
+    const untitled = state.untitled ?? !state.path;
+    if (!state.name || (!untitled && !state.path)) continue;
+    seen.add(state.recoveryId);
+    tabs.push({ ...state, path: untitled ? "" : state.path ?? "", name: state.name, untitled, mode });
+  }
+  return { tabs, seen };
+}
+
+function parseSessionPanes(rawPanes: unknown, seen: ReadonlySet<string>): SessionPane[] {
+  if (!Array.isArray(rawPanes)) return [];
+  const panes: SessionPane[] = [];
+  const seenPanes = new Set<string>();
+  for (const candidate of rawPanes) {
+    if (panes.length >= MAX_SPLIT_PANES) break;
+    if (typeof candidate !== "object" || candidate === null) continue;
+    const { recoveryId, weight } = candidate as { recoveryId?: unknown; weight?: unknown };
+    const validId = typeof recoveryId === "string" && seen.has(recoveryId) && !seenPanes.has(recoveryId);
+    const validWeight = typeof weight === "number" && Number.isFinite(weight) && weight > 0;
+    if (!validId || !validWeight) continue;
+    seenPanes.add(recoveryId);
+    panes.push({ recoveryId, weight });
+  }
+  return panes;
+}
+
 /** Parses a stored window session; broken tabs are skipped, never the whole session. */
 export function parseWindowSession(raw: string): WindowSession | null {
   let value: unknown;
@@ -72,41 +105,11 @@ export function parseWindowSession(raw: string): WindowSession | null {
   if (typeof value !== "object" || value === null || !Array.isArray((value as { tabs?: unknown }).tabs)) return null;
   const source = value as { version?: unknown; activeRecoveryId?: unknown; tabs: unknown[]; panes?: unknown };
   if (source.version !== SESSION_VERSION) return null;
-  const tabs: SessionTab[] = [];
-  const seen = new Set<string>();
-  for (const candidate of source.tabs) {
-    const state = parseTransferState(candidate);
-    if (!state || seen.has(state.recoveryId)) continue;
-    const record = candidate as Record<string, unknown>;
-    const mode = VIEW_MODES.includes(record.mode as ViewMode) ? (record.mode as ViewMode) : "edit";
-    const untitled = state.untitled ?? !state.path;
-    if (!state.name || (!untitled && !state.path)) continue;
-    seen.add(state.recoveryId);
-    tabs.push({ ...state, path: untitled ? "" : state.path ?? "", name: state.name, untitled, mode });
-  }
+  const { tabs, seen } = parseSessionTabs(source.tabs);
   const active = typeof source.activeRecoveryId === "string" && seen.has(source.activeRecoveryId)
     ? source.activeRecoveryId
     : undefined;
-  const panes: SessionPane[] = [];
-  if (Array.isArray(source.panes)) {
-    const seenPanes = new Set<string>();
-    for (const candidate of source.panes) {
-      if (panes.length >= MAX_SPLIT_PANES) break;
-      if (typeof candidate !== "object" || candidate === null) continue;
-      const { recoveryId, weight } = candidate as { recoveryId?: unknown; weight?: unknown };
-      if (
-        typeof recoveryId === "string" &&
-        seen.has(recoveryId) &&
-        !seenPanes.has(recoveryId) &&
-        typeof weight === "number" &&
-        Number.isFinite(weight) &&
-        weight > 0
-      ) {
-        seenPanes.add(recoveryId);
-        panes.push({ recoveryId, weight });
-      }
-    }
-  }
+  const panes = parseSessionPanes(source.panes, seen);
   return {
     version: SESSION_VERSION,
     ...(active ? { activeRecoveryId: active } : {}),

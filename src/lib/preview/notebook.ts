@@ -29,10 +29,10 @@ export interface NotebookDocument {
 }
 
 export const MAX_NOTEBOOK_CELLS = 200;
-export const MAX_NOTEBOOK_SOURCE_CHARACTERS = 8_000_000;
-export const MAX_NOTEBOOK_RENDER_CHARACTERS = 500_000;
-export const MAX_NOTEBOOK_OUTPUTS_PER_CELL = 50;
-export const MAX_NOTEBOOK_OUTPUT_CHARACTERS = 200_000;
+const MAX_NOTEBOOK_SOURCE_CHARACTERS = 8_000_000;
+const MAX_NOTEBOOK_RENDER_CHARACTERS = 500_000;
+const MAX_NOTEBOOK_OUTPUTS_PER_CELL = 50;
+const MAX_NOTEBOOK_OUTPUT_CHARACTERS = 200_000;
 const MAX_IMAGE_BASE64_LENGTH = 8 * 1024 * 1024;
 const MAX_SVG_OUTPUT_LENGTH = 2 * 1024 * 1024;
 
@@ -139,15 +139,46 @@ function parseCell(value: unknown): NotebookCell {
   };
 }
 
+function parseImageData(data: Record<string, unknown>): NotebookOutput | null {
+  for (const [mime, extension] of IMAGE_TYPES) {
+    if (!(mime in data)) continue;
+    const encoded = multilineText(data[mime]).replace(/\s+/g, "");
+    if (encoded.length > MAX_IMAGE_BASE64_LENGTH || !base64Pattern.test(encoded)) continue;
+    return { kind: "image", dataUrl: `data:image/${extension};base64,${encoded}`, alt: `${extension}-Ausgabe` };
+  }
+  if ("image/svg+xml" in data) {
+    const svg = multilineText(data["image/svg+xml"]);
+    if (svg.length <= MAX_SVG_OUTPUT_LENGTH && /<svg\b/i.test(svg)) {
+      return { kind: "image", dataUrl: svgDataUrl(svg), alt: "svg-Ausgabe" };
+    }
+  }
+  return null;
+}
+
+function parseRichData(data: Record<string, unknown>): NotebookOutput | null {
+  const image = parseImageData(data);
+  if (image) return image;
+  if ("text/markdown" in data) return { kind: "markdown", source: limitText(multilineText(data["text/markdown"])) };
+  if ("text/latex" in data) return { kind: "latex", source: limitText(multilineText(data["text/latex"])) };
+  if ("application/json" in data) {
+    const json = data["application/json"];
+    let text: string | undefined;
+    try { text = typeof json === "string" ? json : JSON.stringify(json, null, 2); }
+    catch { text = "JSON-Ausgabe ist zu tief verschachtelt."; }
+    return { kind: "json", text: limitText(text ?? "") };
+  }
+  if ("text/plain" in data) return { kind: "text", text: limitText(stripAnsi(multilineText(data["text/plain"]))) };
+  if ("text/html" in data) return { kind: "html-only" };
+  return null;
+}
+
 function parseOutput(value: unknown): NotebookOutput | null {
   const output = isRecord(value) ? value : {};
   const outputType = stringValue(output.output_type);
-
   if (outputType === "stream") {
     const name = stringValue(output.name) === "stderr" ? "stderr" : "stdout";
     return { kind: "stream", name, text: limitText(stripAnsi(multilineText(output.text))) };
   }
-
   if (outputType === "error") {
     const traceback = Array.isArray(output.traceback)
       ? output.traceback.map((line) => stripAnsi(multilineText(line))).join("\n")
@@ -159,45 +190,9 @@ function parseOutput(value: unknown): NotebookOutput | null {
       traceback: limitText(traceback),
     };
   }
-
   if (outputType === "execute_result" || outputType === "display_data") {
-    const data = isRecord(output.data) ? output.data : {};
-    for (const [mime, extension] of IMAGE_TYPES) {
-      if (!(mime in data)) continue;
-      const encoded = multilineText(data[mime]).replace(/\s+/g, "");
-      if (encoded.length > MAX_IMAGE_BASE64_LENGTH || !base64Pattern.test(encoded)) continue;
-      return { kind: "image", dataUrl: `data:image/${extension};base64,${encoded}`, alt: `${extension}-Ausgabe` };
-    }
-    if ("image/svg+xml" in data) {
-      // Matplotlib and Plotly export vector output. As an <img> data URL the SVG
-      // cannot run scripts or load external resources, like the SVG preview.
-      const svg = multilineText(data["image/svg+xml"]);
-      if (svg.length <= MAX_SVG_OUTPUT_LENGTH && /<svg\b/i.test(svg)) {
-        return { kind: "image", dataUrl: svgDataUrl(svg), alt: "svg-Ausgabe" };
-      }
-    }
-    if ("text/markdown" in data) {
-      return { kind: "markdown", source: limitText(multilineText(data["text/markdown"])) };
-    }
-    if ("text/latex" in data) {
-      return { kind: "latex", source: limitText(multilineText(data["text/latex"])) };
-    }
-    if ("application/json" in data) {
-      const json = data["application/json"];
-      let text: string | undefined;
-      try { text = typeof json === "string" ? json : JSON.stringify(json, null, 2); }
-      catch { text = "JSON-Ausgabe ist zu tief verschachtelt."; }
-      return { kind: "json", text: limitText(text ?? "") };
-    }
-    if ("text/plain" in data) {
-      return { kind: "text", text: limitText(stripAnsi(multilineText(data["text/plain"]))) };
-    }
-    if ("text/html" in data) {
-      return { kind: "html-only" };
-    }
-    return null;
+    return parseRichData(isRecord(output.data) ? output.data : {});
   }
-
   return null;
 }
 

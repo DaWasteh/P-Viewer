@@ -99,51 +99,60 @@ function wordRange(state: EditorState, range: SelectionRange): { from: number; t
   return word && word.from < range.head + 1 && word.to > range.head - 1 && word.to > word.from ? word : null;
 }
 
+/** Resolves an inline selection, expanding an empty cursor to its surrounding word. */
+function targetInlineRange(state: EditorState, range: SelectionRange): { from: number; to: number; selected: string } {
+  let { from, to } = range;
+  if (range.empty) {
+    const word = wordRange(state, range);
+    if (word) ({ from, to } = word);
+  }
+  return { from, to, selected: state.sliceDoc(from, to) };
+}
+
+function stripDelimitedSelection(from: number, to: number, openLength: number, closeLength: number) {
+  return {
+    changes: [
+      { from, to: from + openLength },
+      { from: to - closeLength, to },
+    ],
+    range: EditorSelection.range(from, to - openLength - closeLength),
+  };
+}
+
+function stripOuterDelimiters(from: number, to: number, openLength: number, closeLength: number) {
+  return {
+    changes: [
+      { from: from - openLength, to: from },
+      { from: to, to: to + closeLength },
+    ],
+    range: EditorSelection.range(from - openLength, to - openLength),
+  };
+}
+
 function toggleMarkdownInline(state: EditorState, format: InlineFormat): TransactionSpec {
   const { char } = MARKDOWN_INLINE[format];
-  const underscoreAlternative = format === "bold" || format === "italic";
+  const markers = format === "bold" || format === "italic" ? [char, "_"] : [char];
   return {
     ...state.changeByRange((range) => {
-      let { from, to } = range;
-      if (range.empty) {
-        const word = wordRange(state, range);
-        if (word) ({ from, to } = word);
-      }
-      const selected = state.sliceDoc(from, to);
+      const { from, to, selected } = targetInlineRange(state, range);
 
       // Markers inside the selection: "**Hallo**" selected → "Hallo".
-      for (const marker of underscoreAlternative ? [char, "_"] : [char]) {
+      for (const marker of markers) {
         const inner = Math.min(runLength(selected, marker, false), runLength(selected, marker, true));
         if (selected.length > inner * 2 && markdownActive(format, inner)) {
           const remove = Math.min(inner, -markdownDelta(format, inner));
-          if (remove > 0) {
-            return {
-              changes: [
-                { from, to: from + remove },
-                { from: to - remove, to },
-              ],
-              range: EditorSelection.range(from, to - remove * 2),
-            };
-          }
+          if (remove > 0) return stripDelimitedSelection(from, to, remove, remove);
         }
       }
 
       // Markers around the selection: "**Hallo**" with Hallo selected.
       const before = state.sliceDoc(Math.max(0, from - 6), from);
       const after = state.sliceDoc(to, Math.min(state.doc.length, to + 6));
-      for (const marker of underscoreAlternative ? [char, "_"] : [char]) {
+      for (const marker of markers) {
         const run = Math.min(runLength(before, marker, true), runLength(after, marker, false));
         if (run > 0 && markdownActive(format, run) && (marker === char || format !== "boldItalic")) {
           const remove = Math.min(run, -markdownDelta(format, run));
-          if (remove > 0) {
-            return {
-              changes: [
-                { from: from - remove, to: from },
-                { from: to, to: to + remove },
-              ],
-              range: EditorSelection.range(from - remove, to - remove),
-            };
-          }
+          if (remove > 0) return stripOuterDelimiters(from, to, remove, remove);
         }
       }
 
@@ -175,32 +184,16 @@ function toggleHtmlInline(state: EditorState, format: InlineFormat): Transaction
   const pairs: Array<[string, string]> = [[tags.open, tags.close], ...tags.alternatives];
   return {
     ...state.changeByRange((range) => {
-      let { from, to } = range;
-      if (range.empty) {
-        const word = wordRange(state, range);
-        if (word) ({ from, to } = word);
-      }
-      const selected = state.sliceDoc(from, to);
+      const { from, to, selected } = targetInlineRange(state, range);
+      const lowerSelected = selected.toLowerCase();
       for (const [open, close] of pairs) {
-        if (selected.length >= open.length + close.length && selected.toLowerCase().startsWith(open) && selected.toLowerCase().endsWith(close)) {
-          return {
-            changes: [
-              { from, to: from + open.length },
-              { from: to - close.length, to },
-            ],
-            range: EditorSelection.range(from, to - open.length - close.length),
-          };
+        if (selected.length >= open.length + close.length && lowerSelected.startsWith(open) && lowerSelected.endsWith(close)) {
+          return stripDelimitedSelection(from, to, open.length, close.length);
         }
         const before = state.sliceDoc(Math.max(0, from - open.length), from).toLowerCase();
         const after = state.sliceDoc(to, Math.min(state.doc.length, to + close.length)).toLowerCase();
         if (before === open && after === close) {
-          return {
-            changes: [
-              { from: from - open.length, to: from },
-              { from: to, to: to + close.length },
-            ],
-            range: EditorSelection.range(from - open.length, to - open.length),
-          };
+          return stripOuterDelimiters(from, to, open.length, close.length);
         }
       }
       const body = from === to ? PLACEHOLDER[format] : "";
